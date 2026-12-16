@@ -5,9 +5,11 @@ use js_sys::Date;
 use web_sys::{Element, HtmlElement, WebGlTexture};
 use wasm_bindgen::JsCast;
 use rand::Rng;
+use std::rc::Rc;
 
 pub struct Body {
-    pub mesh: Mesh,
+    pub mesh: Rc<Mesh>,
+    pub is_belt: bool,
     pub radius: f32,
     pub orbit_radius: f32,
     pub orbit_speed: f32,
@@ -63,11 +65,9 @@ pub struct SolarSystem {
     background_texture: Option<WebGlTexture>,
     galaxy_texture: Option<WebGlTexture>,
     focused_body_index: Option<usize>,
-    sphere_mesh: Mesh,
-    asteroid_mesh: Mesh,
+    belt_mesh: Mesh,
     ring_mesh: Mesh,
     system_type: SystemType,
-    sun_texture: Option<WebGlTexture>,
     use_celsius: bool,
     asteroid_belt_label: Option<HtmlElement>,
     kuiper_belt_label: Option<HtmlElement>,
@@ -78,6 +78,49 @@ pub struct SolarSystem {
     info_speed_element: Option<Element>,
     last_speed_text: String,
     galaxy_labels: Vec<(HtmlElement, (f32, f32))>,
+    occluder_indices: Vec<usize>,
+    instance_data: Vec<f32>,
+    screen_data: Vec<BodyScreenData>,
+    countries_visible: bool,
+}
+
+struct BodyScreenData {
+    index: usize,
+    screen_x: f32,
+    screen_y: f32,
+    label_y: f32,
+    radius_px: f32,
+    depth: f32,
+}
+
+fn orbital_position(body: &Body, angle: f32) -> Vector3<f32> {
+    let e = body.eccentricity;
+    let big_e = angle + e * angle.sin();
+    let x_orb_raw = body.orbit_radius * (big_e.cos() - e);
+    let z_orb_raw = body.orbit_radius * (1.0 - e * e).sqrt() * big_e.sin();
+    let (sin_w, cos_w) = body.argument_of_periapsis.sin_cos();
+    let x_orb = x_orb_raw * cos_w + z_orb_raw * sin_w;
+    let z_orb = -x_orb_raw * sin_w + z_orb_raw * cos_w;
+    let (sin_i, cos_i) = body.orbit_inclination.sin_cos();
+    let y_incl = z_orb * sin_i;
+    let z_incl = z_orb * cos_i;
+    let (sin_o, cos_o) = body.longitude_of_ascending_node.sin_cos();
+    Vector3::new(
+        x_orb * cos_o + z_incl * sin_o,
+        y_incl,
+        -x_orb * sin_o + z_incl * cos_o,
+    )
+}
+
+fn place_label(element: &HtmlElement, x: f32, y: f32, center: &str) {
+    let _ = element.set_attribute(
+        "style",
+        &format!("display:block;left:0;top:0;transform:translate({}) translate({:.1}px,{:.1}px)", center, x, y),
+    );
+}
+
+fn hide_label(element: &HtmlElement) {
+    let _ = element.set_attribute("style", "display:none");
 }
 
 fn photometry_preset(name: &str) -> Option<[f32; 6]> {
@@ -100,7 +143,7 @@ fn photometry_preset(name: &str) -> Option<[f32; 6]> {
     }
 }
 
-const BELT_PHOTOMETRY: [f32; 6] = [0.08, -0.20, 0.05, 0.8, 0.0, 1.0];
+
 
 fn galaxy_hash(x: i32, y: i32, seed: i32) -> f32 {
     let mut h = (x.wrapping_mul(374761393)).wrapping_add(y.wrapping_mul(668265263)).wrapping_add(seed.wrapping_mul(1442695041));
@@ -183,6 +226,7 @@ fn generate_milky_way_texture() -> (Vec<u8>, i32, i32) {
 fn collect_shadow_occluders(
     bodies: &[Body],
     positions: &[Vector3<f32>],
+    occluder_indices: &[usize],
     target: Vector3<f32>,
     star_rel: Vector3<f32>,
     body_index: usize,
@@ -196,13 +240,11 @@ fn collect_shadow_occluders(
     }
     let dir = to_light / light_dist;
     let mut candidates: Vec<(f32, [f32; 4])> = Vec::new();
-    for (j, other) in bodies.iter().enumerate() {
-        if j == 0 || j == body_index {
+    for &j in occluder_indices {
+        if j == body_index {
             continue;
         }
-        if other.name.starts_with("Asteroid") || other.name.starts_with("Kuiper") || other.name.starts_with("Oort") {
-            continue;
-        }
+        let other = &bodies[j];
         let rel = positions[j] - target;
         let oc = rel - body_rel;
         let t = oc.dot(&dir);
@@ -221,27 +263,14 @@ fn collect_shadow_occluders(
     candidates.into_iter().take(max_count).map(|(_, v)| v).collect()
 }
 
-fn compute_positions(bodies: &[Body], out: &mut Vec<Vector3<f32>>) {
+fn compute_positions(bodies: &[Body], out: &mut Vec<Vector3<f32>>, include_belts: bool) {
     out.resize(bodies.len(), Vector3::zeros());
     for i in 0..bodies.len() {
         let body = &bodies[i];
-        let m = body.orbit_angle;
-        let e = body.eccentricity;
-        let big_e = m + e * m.sin();
-        let x_orb_raw = body.orbit_radius * (big_e.cos() - e);
-        let z_orb_raw = body.orbit_radius * (1.0 - e * e).sqrt() * big_e.sin();
-        let w = body.argument_of_periapsis;
-        let (sin_w, cos_w) = w.sin_cos();
-        let x_orb = x_orb_raw * cos_w + z_orb_raw * sin_w;
-        let z_orb = -x_orb_raw * sin_w + z_orb_raw * cos_w;
-        let y_incl = z_orb * body.orbit_inclination.sin();
-        let z_incl = z_orb * body.orbit_inclination.cos();
-        let omega = body.longitude_of_ascending_node;
-        let (sin_o, cos_o) = omega.sin_cos();
-        let x_final = x_orb * cos_o + z_incl * sin_o;
-        let y_final = y_incl;
-        let z_final = -x_orb * sin_o + z_incl * cos_o;
-        let mut pos = Vector3::new(x_final, y_final, z_final);
+        if body.is_belt && !include_belts {
+            continue;
+        }
+        let mut pos = orbital_position(body, body.orbit_angle);
         if let Some(pidx) = body.parent {
             pos += out[pidx];
         }
@@ -278,9 +307,10 @@ impl Drop for SolarSystem {
 }
 
 impl SolarSystem {
-    pub fn new(renderer: Renderer, system_type: SystemType) -> Self {        let mut bodies = Vec::new();
-        let sphere_mesh = Mesh::sphere(1.0, 20, 20, 1.0, 1.0, 1.0);
-        let asteroid_mesh = Mesh::sphere(1.0, 6, 6, 1.0, 1.0, 1.0);
+    pub fn new(renderer: Renderer, system_type: SystemType) -> Self {
+        let mut bodies = Vec::new();
+        let sphere_mesh = Rc::new(Mesh::sphere(1.0, 40, 40, 1.0, 1.0, 1.0));
+        let belt_mesh = Mesh::quad(2.0, 2.0);
         let ring_mesh = Mesh::quad(2.0, 2.0);
         
         let now_ms = Date::now();
@@ -320,10 +350,11 @@ impl SolarSystem {
              list.set_inner_html("");
         }
 
-        let create_body = |name: &str, radius: f32, orbit_radius: f32, orbit_speed: f32, mean_longitude: f32, color: (f32, f32, f32), parent: Option<usize>, mesh_fn: fn(f32, u16, u16, f32, f32, f32) -> Mesh, texture_url: Option<&str>, night_texture_url: Option<&str>, cloud_texture_url: Option<&str>, ring_texture_url: Option<&str>, ring_radius: f32, rotation_period: f32, axial_tilt: f32, orbit_inclination: f32, longitude_of_ascending_node: f32, argument_of_periapsis: f32, eccentricity: f32, mass: &str, temperature: f32, description: &str, ring_inner_radius: Option<f32>| {
+        let create_body = |name: &str, radius: f32, orbit_radius: f32, orbit_speed: f32, mean_longitude: f32, color: (f32, f32, f32), parent: Option<usize>, texture_url: Option<&str>, night_texture_url: Option<&str>, cloud_texture_url: Option<&str>, ring_texture_url: Option<&str>, ring_radius: f32, rotation_period: f32, axial_tilt: f32, orbit_inclination: f32, longitude_of_ascending_node: f32, argument_of_periapsis: f32, eccentricity: f32, mass: &str, temperature: f32, description: &str, ring_inner_radius: Option<f32>| {
+            let is_small = name.starts_with("Asteroid") || name.starts_with("Kuiper") || name.starts_with("Oort");
             let mut label_element = None;
             if let Some(container) = &labels_container {
-                if !name.starts_with("Asteroid") && !name.starts_with("Kuiper") && !name.starts_with("Oort") {
+                if !is_small {
                     let el = document.create_element("div").unwrap();
                     el.set_class_name("solar-label");
                     el.set_text_content(Some(name));
@@ -339,25 +370,7 @@ impl SolarSystem {
             let cloud_texture = cloud_texture_url.and_then(|url| load_texture(url));
             let ring_texture = ring_texture_url.and_then(|url| load_texture(url));
 
-            let (mesh_r, mesh_g, mesh_b) = if texture.is_some() {
-                (1.0, 1.0, 1.0)
-            } else {
-                color
-            };
-
-            let is_small = name.starts_with("Asteroid") || name.starts_with("Kuiper") || name.starts_with("Oort");
-
-            let (slices, stacks) = if is_small {
-                (6, 6)
-            } else {
-                (40, 40)
-            };
-
-            let body_mesh = if is_small {
-                Mesh { vertices: Vec::new(), indices: Vec::new() }
-            } else {
-                mesh_fn(1.0, slices, stacks, mesh_r, mesh_g, mesh_b)
-            };
+            let body_mesh = sphere_mesh.clone();
 
             let (final_temp, is_frozen) = if system_type == SystemType::BlackHole && name != "Black Hole" {
                 (30.0, true)
@@ -375,6 +388,7 @@ impl SolarSystem {
 
             Body {
                 mesh: body_mesh,
+                is_belt: is_small,
                 radius,
                 orbit_radius,
                 orbit_speed,
@@ -382,7 +396,7 @@ impl SolarSystem {
                 mean_longitude_at_epoch: mean_longitude,
                 color,
                 parent,
-                name: name.to_string(),
+                name: if is_small { String::new() } else { name.to_string() },
                 trail: Vec::new(),
                 label_element,
                 texture,
@@ -398,9 +412,9 @@ impl SolarSystem {
                 argument_of_periapsis: argument_of_periapsis.to_radians(),
                 last_trail_angle: orbit_angle,
                 eccentricity,
-                mass: mass.to_string(),
+                mass: if is_small { String::new() } else { mass.to_string() },
                 temperature: final_temp,
-                description: description.to_string(),
+                description: if is_small { String::new() } else { description.to_string() },
                 ring_texture,
                 ring_radius,
                 ring_inner_radius,
@@ -411,68 +425,67 @@ impl SolarSystem {
 
 
         if system_type == SystemType::Sirius {
-            bodies.push(create_body("Sirius A", 0.796, 0.0, 0.0, 0.0, (0.8, 0.9, 1.0), None, Mesh::sphere, None, None, None, None, 0.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0, "4.02 × 10^30 kg", 9940.0, "The brightest star in the night sky.", None));
+            bodies.push(create_body("Sirius A", 0.796, 0.0, 0.0, 0.0, (0.8, 0.9, 1.0), None, None, None, None, None, 0.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0, "4.02 × 10^30 kg", 9940.0, "The brightest star in the night sky.", None));
             let p_sirius_b = 18309.5;
-            bodies.push(create_body("Sirius B", 0.0039, 1980.0, get_orbit_speed(p_sirius_b), 0.0, (0.9, 0.9, 1.0), Some(0), Mesh::sphere, None, None, None, None, 0.0, 10.0, 0.0, 136.5, 0.0, 0.0, 0.592, "2.02 × 10^30 kg", 25000.0, "A white dwarf companion to Sirius A.", None));
+            bodies.push(create_body("Sirius B", 0.0039, 1980.0, get_orbit_speed(p_sirius_b), 0.0, (0.9, 0.9, 1.0), Some(0), None, None, None, None, 0.0, 10.0, 0.0, 136.5, 0.0, 0.0, 0.592, "2.02 × 10^30 kg", 25000.0, "A white dwarf companion to Sirius A.", None));
         } else {
             if system_type == SystemType::BlackHole {
                 // 3km radius. Earth (6371km) is 0.0042.
                 // 3km = 3 * (0.0042 / 6371) = 0.0000019777
                 let bh_radius = 0.0000019777;
-                bodies.push(create_body("Black Hole", bh_radius, 0.0, 0.0, 0.0, (0.0, 0.0, 0.0), None, Mesh::sphere, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "1.989 × 10^30 kg", 0.0, "A black hole with the same mass as the Sun. Event Horizon: 3km.", None));
+                bodies.push(create_body("Black Hole", bh_radius, 0.0, 0.0, 0.0, (0.0, 0.0, 0.0), None, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "1.989 × 10^30 kg", 0.0, "A black hole with the same mass as the Sun. Event Horizon: 3km.", None));
             } else {
-                bodies.push(create_body("Sun", 0.465, 0.0, 0.0, 0.0, (1.0, 1.0, 0.0), None, Mesh::sphere, None, None, None, None, 0.0, 25.0, 7.25, 0.0, 0.0, 0.0, 0.0, "1.989 × 10^30 kg", 5778.0, "The star at the center of our Solar System.", None));
+                bodies.push(create_body("Sun", 0.465, 0.0, 0.0, 0.0, (1.0, 1.0, 0.0), None, None, None, None, None, 0.0, 25.0, 7.25, 0.0, 0.0, 0.0, 0.0, "1.989 × 10^30 kg", 5778.0, "The star at the center of our Solar System.", None));
             }
 
         let p_mercury = 87.969;
 
-        bodies.push(create_body("Mercury", 0.0016, 39.0, get_orbit_speed(p_mercury), 252.25, (0.5, 0.5, 0.5), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_mercury.jpg"), None, None, None, 0.0, 58.6, 0.03, 7.0, 0.0, 0.0, 0.205, "3.285 × 10^23 kg", 440.0, "The smallest planet in the Solar System and the closest to the Sun.", None));
+        bodies.push(create_body("Mercury", 0.0016, 39.0, get_orbit_speed(p_mercury), 252.25, (0.5, 0.5, 0.5), Some(0), Some("projects/solar_system/assets/textures/2k_mercury.jpg"), None, None, None, 0.0, 58.6, 0.03, 7.0, 0.0, 0.0, 0.205, "3.285 × 10^23 kg", 440.0, "The smallest planet in the Solar System and the closest to the Sun.", None));
 
         let p_venus = 224.701;
 
-        bodies.push(create_body("Venus", 0.004, 72.0, get_orbit_speed(p_venus), 181.98, (0.9, 0.7, 0.2), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_venus_surface.jpg"), None, Some("projects/solar_system/assets/textures/2k_venus_atmosphere.jpg"), None, 0.0, -243.0, 177.3, 3.4, 0.0, 0.0, 0.007, "4.867 × 10^24 kg", 737.0, "The second planet from the Sun. It has a dense atmosphere.", None));
+        bodies.push(create_body("Venus", 0.004, 72.0, get_orbit_speed(p_venus), 181.98, (0.9, 0.7, 0.2), Some(0), Some("projects/solar_system/assets/textures/2k_venus_surface.jpg"), None, Some("projects/solar_system/assets/textures/2k_venus_atmosphere.jpg"), None, 0.0, -243.0, 177.3, 3.4, 0.0, 0.0, 0.007, "4.867 × 10^24 kg", 737.0, "The second planet from the Sun. It has a dense atmosphere.", None));
 
         let p_earth = 365.256;
 
         if system_type == SystemType::BlackHole {
-            bodies.push(create_body("Earth", 0.0042, 100.0, get_orbit_speed(p_earth), 100.46, (0.8, 0.9, 1.0), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/8k_earth_daymap.jpg"), None, None, None, 0.0, 1.0, 23.4, 0.0, 0.0, 0.0, 0.017, "5.972 × 10^24 kg", 30.0, "A frozen wasteland orbiting a black hole.", None));
+            bodies.push(create_body("Earth", 0.0042, 100.0, get_orbit_speed(p_earth), 100.46, (0.8, 0.9, 1.0), Some(0), Some("projects/solar_system/assets/textures/8k_earth_daymap.jpg"), None, None, None, 0.0, 1.0, 23.4, 0.0, 0.0, 0.0, 0.017, "5.972 × 10^24 kg", 30.0, "A frozen wasteland orbiting a black hole.", None));
         } else {
-            bodies.push(create_body("Earth", 0.0042, 100.0, get_orbit_speed(p_earth), 100.46, (0.0, 0.0, 1.0), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/8k_earth_daymap.jpg"), Some("projects/solar_system/assets/textures/8k_earth_nightmap.jpg"), Some("projects/solar_system/assets/textures/8k_earth_clouds.jpg"), None, 0.0, 1.0, 23.4, 0.0, 0.0, 0.0, 0.017, "5.972 × 10^24 kg", 288.0, "Our home planet, the third from the Sun.", None));
+            bodies.push(create_body("Earth", 0.0042, 100.0, get_orbit_speed(p_earth), 100.46, (0.0, 0.0, 1.0), Some(0), Some("projects/solar_system/assets/textures/8k_earth_daymap.jpg"), Some("projects/solar_system/assets/textures/8k_earth_nightmap.jpg"), Some("projects/solar_system/assets/textures/8k_earth_clouds.jpg"), None, 0.0, 1.0, 23.4, 0.0, 0.0, 0.0, 0.017, "5.972 × 10^24 kg", 288.0, "Our home planet, the third from the Sun.", None));
         }
 
         let p_moon = 27.322;
 
-        bodies.push(create_body("Moon", 0.0011, 0.257, get_orbit_speed(p_moon), 0.0, (0.6, 0.6, 0.6), Some(3), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_moon.jpg"), None, None, None, 0.0, 27.3, 6.7, 5.1, 0.0, 0.0, 0.055, "7.342 × 10^22 kg", 220.0, "Earth's only natural satellite.", None));
+        bodies.push(create_body("Moon", 0.0011, 0.257, get_orbit_speed(p_moon), 0.0, (0.6, 0.6, 0.6), Some(3), Some("projects/solar_system/assets/textures/2k_moon.jpg"), None, None, None, 0.0, 27.3, 6.7, 5.1, 0.0, 0.0, 0.055, "7.342 × 10^22 kg", 220.0, "Earth's only natural satellite.", None));
 
         let p_mars = 686.980;
 
-        bodies.push(create_body("Mars", 0.0022, 152.0, get_orbit_speed(p_mars), 355.45, (1.0, 0.0, 0.0), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_mars.jpg"), None, None, None, 0.0, 1.03, 25.2, 1.85, 0.0, 0.0, 0.094, "6.39 × 10^23 kg", 210.0, "The fourth planet from the Sun, known as the Red Planet.", None));
+        bodies.push(create_body("Mars", 0.0022, 152.0, get_orbit_speed(p_mars), 355.45, (1.0, 0.0, 0.0), Some(0), Some("projects/solar_system/assets/textures/2k_mars.jpg"), None, None, None, 0.0, 1.03, 25.2, 1.85, 0.0, 0.0, 0.094, "6.39 × 10^23 kg", 210.0, "The fourth planet from the Sun, known as the Red Planet.", None));
         let mars_idx = bodies.len() - 1;
 
         // Mars Moons
-        bodies.push(create_body("Phobos", 0.00008, 0.006, get_orbit_speed(0.3189), 0.0, (0.6, 0.5, 0.4), Some(mars_idx), Mesh::sphere, Some("projects/solar_system/assets/textures/phobos.webp"), None, None, None, 0.0, 0.3189, 0.0, 1.0, 0.0, 0.0, 0.015, "1.06 × 10^16 kg", 233.0, "The larger and inner of the two natural satellites of Mars.", None));
-        bodies.push(create_body("Deimos", 0.00004, 0.015, get_orbit_speed(1.262), 0.0, (0.7, 0.6, 0.5), Some(mars_idx), Mesh::sphere, Some("projects/solar_system/assets/textures/deimos.webp"), None, None, None, 0.0, 1.262, 0.0, 0.9, 0.0, 0.0, 0.0002, "1.47 × 10^15 kg", 233.0, "The smaller and outer of the two natural satellites of Mars.", None));
+        bodies.push(create_body("Phobos", 0.00008, 0.006, get_orbit_speed(0.3189), 0.0, (0.6, 0.5, 0.4), Some(mars_idx), Some("projects/solar_system/assets/textures/phobos.webp"), None, None, None, 0.0, 0.3189, 0.0, 1.0, 0.0, 0.0, 0.015, "1.06 × 10^16 kg", 233.0, "The larger and inner of the two natural satellites of Mars.", None));
+        bodies.push(create_body("Deimos", 0.00004, 0.015, get_orbit_speed(1.262), 0.0, (0.7, 0.6, 0.5), Some(mars_idx), Some("projects/solar_system/assets/textures/deimos.webp"), None, None, None, 0.0, 1.262, 0.0, 0.9, 0.0, 0.0, 0.0002, "1.47 × 10^15 kg", 233.0, "The smaller and outer of the two natural satellites of Mars.", None));
 
 
         let p_ceres = 1681.6;
-        bodies.push(create_body("Ceres", 0.00029, 277.0, get_orbit_speed(p_ceres), 0.0, (0.4, 0.4, 0.4), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_ceres_fictional.jpg"), None, None, None, 0.0, 0.375, 4.0, 10.6, 0.0, 0.0, 0.076, "9.393 × 10^20 kg", 168.0, "The largest object in the asteroid belt.", None));
+        bodies.push(create_body("Ceres", 0.00029, 277.0, get_orbit_speed(p_ceres), 0.0, (0.4, 0.4, 0.4), Some(0), Some("projects/solar_system/assets/textures/2k_ceres_fictional.jpg"), None, None, None, 0.0, 0.375, 4.0, 10.6, 0.0, 0.0, 0.076, "9.393 × 10^20 kg", 168.0, "The largest object in the asteroid belt.", None));
 
         let mut rng = rand::thread_rng();
-        for i in 0..1500 {
+        for _ in 0..1500 {
             let angle: f32 = rng.gen_range(0.0..360.0);
             let dist: f32 = rng.gen_range(220.0..320.0);
             let size: f32 = rng.gen_range(0.00001..0.00005);
             let period = (dist / 100.0).powf(1.5) * 365.256;
             
             bodies.push(create_body(
-                &format!("Asteroid {}", i),
+                "Asteroid",
                 size,
                 dist,
                 get_orbit_speed(period),
                 angle,
                 (0.5, 0.5, 0.5),
                 Some(0),
-                Mesh::sphere,
                 None,
                 None,
                 None,
@@ -493,70 +506,69 @@ impl SolarSystem {
 
         let p_jupiter = 4332.589;
 
-        bodies.push(create_body("Jupiter", 0.047, 520.0, get_orbit_speed(p_jupiter), 34.40, (0.8, 0.6, 0.4), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_jupiter.jpg"), None, None, None, 0.0, 0.41, 3.1, 1.3, 0.0, 0.0, 0.049, "1.898 × 10^27 kg", 165.0, "The largest planet in the Solar System.", None));
+        bodies.push(create_body("Jupiter", 0.047, 520.0, get_orbit_speed(p_jupiter), 34.40, (0.8, 0.6, 0.4), Some(0), Some("projects/solar_system/assets/textures/2k_jupiter.jpg"), None, None, None, 0.0, 0.41, 3.1, 1.3, 0.0, 0.0, 0.049, "1.898 × 10^27 kg", 165.0, "The largest planet in the Solar System.", None));
         let jupiter_idx = bodies.len() - 1;
 
         // Jupiter Moons
-        bodies.push(create_body("Io", 0.0012, 0.28, get_orbit_speed(1.769), 0.0, (0.8, 0.7, 0.2), Some(jupiter_idx), Mesh::sphere, Some("projects/solar_system/assets/textures/io.webp"), None, None, None, 0.0, 1.769, 0.0, 0.0, 0.0, 0.0, 0.004, "8.93 × 10^22 kg", 110.0, "Jupiter's innermost Galilean moon.", None));
-        bodies.push(create_body("Europa", 0.0010, 0.45, get_orbit_speed(3.55), 0.0, (0.9, 0.9, 0.8), Some(jupiter_idx), Mesh::sphere, Some("projects/solar_system/assets/textures/Europa.webp"), None, None, None, 0.0, 3.55, 0.1, 0.47, 0.0, 0.0, 0.009, "4.8 × 10^22 kg", 102.0, "Jupiter's icy moon.", None));
-        bodies.push(create_body("Ganymede", 0.0017, 0.71, get_orbit_speed(7.15), 0.0, (0.6, 0.6, 0.6), Some(jupiter_idx), Mesh::sphere, Some("projects/solar_system/assets/textures/Ganymede.webp"), None, None, None, 0.0, 7.15, 0.2, 0.2, 0.0, 0.0, 0.001, "1.48 × 10^23 kg", 110.0, "The largest moon in the Solar System.", None));
-        bodies.push(create_body("Callisto", 0.0016, 1.25, get_orbit_speed(16.69), 0.0, (0.4, 0.4, 0.4), Some(jupiter_idx), Mesh::sphere, Some("projects/solar_system/assets/textures/Callisto.webp"), None, None, None, 0.0, 16.69, 0.0, 0.2, 0.0, 0.0, 0.007, "1.08 × 10^23 kg", 134.0, "Jupiter's heavily cratered moon.", None));
+        bodies.push(create_body("Io", 0.0012, 0.28, get_orbit_speed(1.769), 0.0, (0.8, 0.7, 0.2), Some(jupiter_idx), Some("projects/solar_system/assets/textures/io.webp"), None, None, None, 0.0, 1.769, 0.0, 0.0, 0.0, 0.0, 0.004, "8.93 × 10^22 kg", 110.0, "Jupiter's innermost Galilean moon.", None));
+        bodies.push(create_body("Europa", 0.0010, 0.45, get_orbit_speed(3.55), 0.0, (0.9, 0.9, 0.8), Some(jupiter_idx), Some("projects/solar_system/assets/textures/Europa.webp"), None, None, None, 0.0, 3.55, 0.1, 0.47, 0.0, 0.0, 0.009, "4.8 × 10^22 kg", 102.0, "Jupiter's icy moon.", None));
+        bodies.push(create_body("Ganymede", 0.0017, 0.71, get_orbit_speed(7.15), 0.0, (0.6, 0.6, 0.6), Some(jupiter_idx), Some("projects/solar_system/assets/textures/Ganymede.webp"), None, None, None, 0.0, 7.15, 0.2, 0.2, 0.0, 0.0, 0.001, "1.48 × 10^23 kg", 110.0, "The largest moon in the Solar System.", None));
+        bodies.push(create_body("Callisto", 0.0016, 1.25, get_orbit_speed(16.69), 0.0, (0.4, 0.4, 0.4), Some(jupiter_idx), Some("projects/solar_system/assets/textures/Callisto.webp"), None, None, None, 0.0, 16.69, 0.0, 0.2, 0.0, 0.0, 0.007, "1.08 × 10^23 kg", 134.0, "Jupiter's heavily cratered moon.", None));
 
         let p_saturn = 10759.22;
 
-        bodies.push(create_body("Saturn", 0.039, 958.0, get_orbit_speed(p_saturn), 49.94, (0.9, 0.8, 0.5), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_saturn.jpg"), None, None, Some("projects/solar_system/assets/textures/2k_saturn_ring_alpha.png"), 0.09, 0.45, 26.7, 2.48, 0.0, 0.0, 0.057, "5.683 × 10^26 kg", 134.0, "The sixth planet from the Sun, famous for its rings.", Some(0.15)));
+        bodies.push(create_body("Saturn", 0.039, 958.0, get_orbit_speed(p_saturn), 49.94, (0.9, 0.8, 0.5), Some(0), Some("projects/solar_system/assets/textures/2k_saturn.jpg"), None, None, Some("projects/solar_system/assets/textures/2k_saturn_ring_alpha.png"), 0.09, 0.45, 26.7, 2.48, 0.0, 0.0, 0.057, "5.683 × 10^26 kg", 134.0, "The sixth planet from the Sun, famous for its rings.", Some(0.15)));
         let saturn_idx = bodies.len() - 1;
 
         // Saturn Moon
-        bodies.push(create_body("Titan", 0.0017, 0.81, get_orbit_speed(15.94), 0.0, (0.9, 0.7, 0.2), Some(saturn_idx), Mesh::sphere, None, None, None, None, 0.0, 15.94, 0.0, 0.3, 0.0, 0.0, 0.028, "1.345 × 10^23 kg", 94.0, "Saturn's largest moon.", None));
+        bodies.push(create_body("Titan", 0.0017, 0.81, get_orbit_speed(15.94), 0.0, (0.9, 0.7, 0.2), Some(saturn_idx), None, None, None, None, 0.0, 15.94, 0.0, 0.3, 0.0, 0.0, 0.028, "1.345 × 10^23 kg", 94.0, "Saturn's largest moon.", None));
 
         // Chariklo (Centaur)
         let p_chariklo = 22911.0; // ~62.7 years
-        bodies.push(create_body("Chariklo", 0.00008, 1500.0, get_orbit_speed(p_chariklo), 0.0, (0.5, 0.4, 0.5), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/chariklo.webp"), None, None, Some("projects/solar_system/assets/textures/2k_saturn_ring_alpha.png"), 0.0002, 0.3, 0.0, 23.4, 0.0, 0.0, 0.17, "Unknown", 50.0, "A centaur with rings between Saturn and Uranus.", Some(0.4)));
+        bodies.push(create_body("Chariklo", 0.00008, 1500.0, get_orbit_speed(p_chariklo), 0.0, (0.5, 0.4, 0.5), Some(0), Some("projects/solar_system/assets/textures/chariklo.webp"), None, None, Some("projects/solar_system/assets/textures/2k_saturn_ring_alpha.png"), 0.0002, 0.3, 0.0, 23.4, 0.0, 0.0, 0.17, "Unknown", 50.0, "A centaur with rings between Saturn and Uranus.", Some(0.4)));
 
         let p_uranus = 30685.4;
 
-        bodies.push(create_body("Uranus", 0.017, 1920.0, get_orbit_speed(p_uranus), 313.23, (0.0, 0.8, 0.8), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_uranus.jpg"), None, None, None, 0.0, -0.72, 97.8, 0.77, 0.0, 0.0, 0.046, "8.681 × 10^25 kg", 76.0, "The seventh planet from the Sun.", None));
+        bodies.push(create_body("Uranus", 0.017, 1920.0, get_orbit_speed(p_uranus), 313.23, (0.0, 0.8, 0.8), Some(0), Some("projects/solar_system/assets/textures/2k_uranus.jpg"), None, None, None, 0.0, -0.72, 97.8, 0.77, 0.0, 0.0, 0.046, "8.681 × 10^25 kg", 76.0, "The seventh planet from the Sun.", None));
 
         let p_neptune = 60189.0;
 
-        bodies.push(create_body("Neptune", 0.016, 3005.0, get_orbit_speed(p_neptune), 304.88, (0.0, 0.0, 0.8), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_neptune.jpg"), None, None, None, 0.0, 0.67, 28.3, 1.77, 0.0, 0.0, 0.011, "1.024 × 10^26 kg", 72.0, "The eighth and farthest-known Solar planet from the Sun.", None));
+        bodies.push(create_body("Neptune", 0.016, 3005.0, get_orbit_speed(p_neptune), 304.88, (0.0, 0.0, 0.8), Some(0), Some("projects/solar_system/assets/textures/2k_neptune.jpg"), None, None, None, 0.0, 0.67, 28.3, 1.77, 0.0, 0.0, 0.011, "1.024 × 10^26 kg", 72.0, "The eighth and farthest-known Solar planet from the Sun.", None));
 
 
         let p_pluto = 90560.0;
-        bodies.push(create_body("Pluto", 0.00075, 3948.0, get_orbit_speed(p_pluto), 0.0, (0.6, 0.5, 0.4), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/Pluto.webp"), None, None, None, 0.0, -6.39, 122.5, 17.16, 0.0, 0.0, 0.244, "1.309 × 10^22 kg", 44.0, "A dwarf planet in the Kuiper belt.", None));
+        bodies.push(create_body("Pluto", 0.00075, 3948.0, get_orbit_speed(p_pluto), 0.0, (0.6, 0.5, 0.4), Some(0), Some("projects/solar_system/assets/textures/Pluto.webp"), None, None, None, 0.0, -6.39, 122.5, 17.16, 0.0, 0.0, 0.244, "1.309 × 10^22 kg", 44.0, "A dwarf planet in the Kuiper belt.", None));
         let pluto_idx = bodies.len() - 1;
 
         // Charon
-        bodies.push(create_body("Charon", 0.00038, 0.013, get_orbit_speed(6.387), 0.0, (0.5, 0.5, 0.5), Some(pluto_idx), Mesh::sphere, Some("projects/solar_system/assets/textures/Charon.webp"), None, None, None, 0.0, 6.387, 0.0, 0.0, 0.0, 0.0, 0.0, "1.586 × 10^21 kg", 53.0, "Pluto's largest moon.", None));
+        bodies.push(create_body("Charon", 0.00038, 0.013, get_orbit_speed(6.387), 0.0, (0.5, 0.5, 0.5), Some(pluto_idx), Some("projects/solar_system/assets/textures/Charon.webp"), None, None, None, 0.0, 6.387, 0.0, 0.0, 0.0, 0.0, 0.0, "1.586 × 10^21 kg", 53.0, "Pluto's largest moon.", None));
 
 
         let p_haumea = 103368.0;
-        bodies.push(create_body("Haumea", 0.00055, 4313.0, get_orbit_speed(p_haumea), 0.0, (0.7, 0.7, 0.7), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_haumea_fictional.jpg"), None, None, None, 0.0, 0.16, 0.0, 28.2, 0.0, 0.0, 0.191, "4.006 × 10^21 kg", 50.0, "A dwarf planet located beyond Neptune's orbit.", None));
+        bodies.push(create_body("Haumea", 0.00055, 4313.0, get_orbit_speed(p_haumea), 0.0, (0.7, 0.7, 0.7), Some(0), Some("projects/solar_system/assets/textures/2k_haumea_fictional.jpg"), None, None, None, 0.0, 0.16, 0.0, 28.2, 0.0, 0.0, 0.191, "4.006 × 10^21 kg", 50.0, "A dwarf planet located beyond Neptune's orbit.", None));
 
 
         let p_makemake = 112862.0;
-        bodies.push(create_body("Makemake", 0.00046, 4579.0, get_orbit_speed(p_makemake), 0.0, (0.8, 0.6, 0.5), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_makemake_fictional.jpg"), None, None, None, 0.0, 0.95, 0.0, 29.0, 0.0, 0.0, 0.159, "3.1 × 10^21 kg", 30.0, "A dwarf planet in the Kuiper belt.", None));
+        bodies.push(create_body("Makemake", 0.00046, 4579.0, get_orbit_speed(p_makemake), 0.0, (0.8, 0.6, 0.5), Some(0), Some("projects/solar_system/assets/textures/2k_makemake_fictional.jpg"), None, None, None, 0.0, 0.95, 0.0, 29.0, 0.0, 0.0, 0.159, "3.1 × 10^21 kg", 30.0, "A dwarf planet in the Kuiper belt.", None));
 
 
         let p_eris = 203443.0;
-        bodies.push(create_body("Eris", 0.00075, 6767.0, get_orbit_speed(p_eris), 0.0, (0.9, 0.9, 0.9), Some(0), Mesh::sphere, Some("projects/solar_system/assets/textures/2k_eris_fictional.jpg"), None, None, None, 0.0, 1.08, 78.0, 44.0, 0.0, 0.0, 0.441, "1.66 × 10^22 kg", 30.0, "The most massive and second-largest known dwarf planet.", None));
+        bodies.push(create_body("Eris", 0.00075, 6767.0, get_orbit_speed(p_eris), 0.0, (0.9, 0.9, 0.9), Some(0), Some("projects/solar_system/assets/textures/2k_eris_fictional.jpg"), None, None, None, 0.0, 1.08, 78.0, 44.0, 0.0, 0.0, 0.441, "1.66 × 10^22 kg", 30.0, "The most massive and second-largest known dwarf planet.", None));
 
-        for i in 0..3000 {
+        for _ in 0..3000 {
             let angle: f32 = rng.gen_range(0.0..360.0);
             let dist: f32 = rng.gen_range(3000.0..5500.0);
             let size: f32 = rng.gen_range(0.0002..0.0006);
             let period = (dist / 100.0).powf(1.5) * 365.256;
             
             bodies.push(create_body(
-                &format!("Kuiper Object {}", i),
+                "Kuiper",
                 size,
                 dist,
                 get_orbit_speed(period),
                 angle,
                 (0.6, 0.6, 0.7),
                 Some(0),
-                Mesh::sphere,
                 None,
                 None,
                 None,
@@ -575,7 +587,7 @@ impl SolarSystem {
             ));
         }
 
-        for i in 0..30000 {
+        for _ in 0..30000 {
             let angle: f32 = rng.gen_range(0.0..360.0);
             // Real scale: Inner Oort ~2,000 AU (200,000 units) to Outer Oort ~50,000 AU (5,000,000 units)
             // Using a logarithmic distribution to have more objects in the inner part would be better, 
@@ -594,14 +606,13 @@ impl SolarSystem {
             let period = (dist / 100.0).powf(1.5) * 365.256;
             
             bodies.push(create_body(
-                &format!("Oort Object {}", i),
+                "Oort",
                 size,
                 dist,
                 get_orbit_speed(period),
                 angle,
                 (0.8, 0.8, 0.9), 
                 Some(0),
-                Mesh::sphere,
                 None,
                 None,
                 None,
@@ -675,48 +686,15 @@ impl SolarSystem {
 
 
         let trail_points = 1000;
-        for i in 0..bodies.len() {
-            let body = &mut bodies[i];
-            if body.name.starts_with("Asteroid") || body.name.starts_with("Kuiper") || body.name.starts_with("Oort") { continue; }
+        let full_circle = 2.0 * std::f32::consts::PI;
+        let angle_step = full_circle / trail_points as f32;
+        for body in bodies.iter_mut() {
+            if body.is_belt { continue; }
             if body.orbit_radius > 0.0 && body.orbit_speed != 0.0 {
-                let full_circle = 2.0 * std::f32::consts::PI;
-                let angle_step = full_circle / trail_points as f32;
-                
-
-
-
-                
+                body.trail.reserve(trail_points * 3);
                 for j in 0..trail_points {
-                    let angle_offset = -full_circle + (j as f32 * angle_step);
-                    let angle = body.orbit_angle + angle_offset;
-                    
-                    // Kepler for initial trail
-                    let m = angle;
-                    let e = body.eccentricity;
-                    let big_e = m + e * m.sin();
-                    
-                    let x_orb_raw = body.orbit_radius * (big_e.cos() - e);
-                    let z_orb_raw = body.orbit_radius * (1.0 - e*e).sqrt() * big_e.sin();
-                    
-                    // Apply Argument of Periapsis
-                    let w = body.argument_of_periapsis;
-                    let (sin_w, cos_w) = w.sin_cos();
-                    let x_orb = x_orb_raw * cos_w + z_orb_raw * sin_w;
-                    let z_orb = -x_orb_raw * sin_w + z_orb_raw * cos_w;
-                    
-                    let y_incl = z_orb * body.orbit_inclination.sin();
-                    let z_incl = z_orb * body.orbit_inclination.cos();
-                    
-                    // Apply Longitude of Ascending Node
-                    let omega = body.longitude_of_ascending_node;
-                    let (sin_o, cos_o) = omega.sin_cos();
-                    
-                    let x_final = x_orb * cos_o + z_incl * sin_o;
-                    let y_final = y_incl;
-                    let z_final = -x_orb * sin_o + z_incl * cos_o;
-                    
-                    let pos = Vector3::new(x_final, y_final, z_final);
-                    
+                    let angle = body.orbit_angle - full_circle + (j as f32 * angle_step);
+                    let pos = orbital_position(body, angle);
                     body.trail.push(pos.x);
                     body.trail.push(pos.y);
                     body.trail.push(pos.z);
@@ -729,8 +707,8 @@ impl SolarSystem {
             list.set_inner_html(""); // Clear existing
             
             for (i, body) in bodies.iter().enumerate() {
-                if body.name.starts_with("Asteroid") || body.name.starts_with("Kuiper") || body.name.starts_with("Oort") { continue; }
-                
+                if body.is_belt { continue; }
+
                 let li = document.create_element("li").unwrap();
                 let category = if body.name == "Sun" || body.name == "Black Hole" || body.name.starts_with("Sirius") {
                     "star"
@@ -787,8 +765,6 @@ impl SolarSystem {
             }
         }
 
-        let sun_texture = if system_type == SystemType::Solar { bodies[0].texture.clone() } else { None };
-
         let focused_body_index = match system_type {
             SystemType::Solar => Some(3),
             SystemType::BlackHole => Some(1),
@@ -811,7 +787,11 @@ impl SolarSystem {
         }
 
         let mut initial_positions = Vec::with_capacity(bodies.len());
-        compute_positions(&bodies, &mut initial_positions);
+        compute_positions(&bodies, &mut initial_positions, true);
+
+        let occluder_indices: Vec<usize> = (1..bodies.len()).filter(|&i| !bodies[i].is_belt).collect();
+        let mut instance_data = Vec::with_capacity(34500 * 8);
+        instance_data.clear();
 
         SolarSystem {
             renderer,
@@ -829,11 +809,9 @@ impl SolarSystem {
             background_texture,
             galaxy_texture,
             focused_body_index,
-            sphere_mesh,
-            asteroid_mesh,
+            belt_mesh,
             ring_mesh,
             system_type,
-            sun_texture,
             use_celsius: true,
             asteroid_belt_label,
             kuiper_belt_label,
@@ -844,6 +822,10 @@ impl SolarSystem {
             info_speed_element: None,
             last_speed_text: String::new(),
             galaxy_labels,
+            occluder_indices,
+            instance_data,
+            screen_data: Vec::new(),
+            countries_visible: false,
         }
     }
 
@@ -946,7 +928,7 @@ impl SolarSystem {
             }
         }
 
-        compute_positions(&self.bodies, &mut self.positions);
+        compute_positions(&self.bodies, &mut self.positions, true);
     }
 
     pub fn set_time_scale(&mut self, scale: f32) {
@@ -1025,7 +1007,7 @@ impl SolarSystem {
         let safe_dt_f = safe_dt as f32;
         for i in 0..self.bodies.len() {
             let body = &mut self.bodies[i];
-            if body.parent.is_some() {
+            if body.orbit_speed.abs() > 0.0 {
                 body.orbit_angle += body.orbit_speed * safe_dt_f * self.time_scale;
                 body.orbit_angle %= 2.0 * std::f32::consts::PI;
             }
@@ -1042,16 +1024,13 @@ impl SolarSystem {
             }
         }
 
-        compute_positions(&self.bodies, &mut self.positions);
+        let belts_visible = self.camera_distance < 20_000_000.0;
+        compute_positions(&self.bodies, &mut self.positions, belts_visible);
 
-        for i in 0..self.bodies.len() {
-            let body = &mut self.bodies[i];
-            if body.orbit_radius <= 0.0 { continue; }
-            if body.name.starts_with("Asteroid") || body.name.starts_with("Kuiper") || body.name.starts_with("Oort") { continue; }
-
-            let e = body.eccentricity;
-            let two_pi = 2.0 * std::f32::consts::PI;
-            let angle_step = two_pi / 1000.0;
+        let two_pi = 2.0 * std::f32::consts::PI;
+        let angle_step = two_pi / 1000.0;
+        for body in self.bodies.iter_mut() {
+            if body.orbit_radius <= 0.0 || body.is_belt { continue; }
 
             let current_angle = body.orbit_angle % two_pi;
             let last_angle = body.last_trail_angle % two_pi;
@@ -1066,24 +1045,10 @@ impl SolarSystem {
 
                 for k in 1..=steps_to_add {
                     let a_angle = body.last_trail_angle + (k as f32 * angle_step);
-                    let m_t = a_angle;
-                    let big_e_t = m_t + e * m_t.sin();
-                    let x_t_raw = body.orbit_radius * (big_e_t.cos() - e);
-                    let z_t_raw = body.orbit_radius * (1.0 - e*e).sqrt() * big_e_t.sin();
-                    let w = body.argument_of_periapsis;
-                    let (sin_w, cos_w) = w.sin_cos();
-                    let x_t = x_t_raw * cos_w + z_t_raw * sin_w;
-                    let z_t = -x_t_raw * sin_w + z_t_raw * cos_w;
-                    let y_incl = z_t * body.orbit_inclination.sin();
-                    let z_incl = z_t * body.orbit_inclination.cos();
-                    let omega = body.longitude_of_ascending_node;
-                    let (sin_o, cos_o) = omega.sin_cos();
-                    let x_final = x_t * cos_o + z_incl * sin_o;
-                    let y_final = y_incl;
-                    let z_final = -x_t * sin_o + z_incl * cos_o;
-                    body.trail.push(x_final);
-                    body.trail.push(y_final);
-                    body.trail.push(z_final);
+                    let pos = orbital_position(body, a_angle);
+                    body.trail.push(pos.x);
+                    body.trail.push(pos.y);
+                    body.trail.push(pos.z);
                 }
 
                 body.last_trail_angle += steps as f32 * angle_step;
@@ -1097,11 +1062,11 @@ impl SolarSystem {
         }
     }
 
-    pub fn render(&self, width: i32, height: i32) {
+    pub fn render(&mut self, width: i32, height: i32) {
+        let dpr = web_sys::window().map(|w| w.device_pixel_ratio() as f32).unwrap_or(1.0).max(1.0);
         self.renderer.clear(0.0, 0.0, 0.0);
-        self.renderer.resize(width, height);
+        self.renderer.resize((width as f32 * dpr) as i32, (height as f32 * dpr) as i32);
         self.renderer.enable_depth_test();
-
 
         let positions = &self.positions;
 
@@ -1112,11 +1077,11 @@ impl SolarSystem {
         };
 
         let aspect = width as f32 / height as f32;
-        let near_plane = 0.001_f32.min(self.camera_distance * 0.05).max(1e-7);
+        let near_plane = (self.camera_distance * 0.02).clamp(1e-5, 0.5);
         let far_plane = if self.camera_distance > 2_000_000.0 {
             300_000_000_000.0
         } else {
-            400_000_000.0
+            (self.camera_distance * 200.0).clamp(20_000.0, 400_000_000.0)
         };
         let projection = Matrix4::new_perspective(aspect, 45.0 * std::f32::consts::PI / 180.0, near_plane, far_plane);
         
@@ -1183,7 +1148,7 @@ impl SolarSystem {
         
         self.renderer.enable_depth_test();
 
-        let mut instance_data = Vec::with_capacity(self.bodies.len() * 7);
+        self.instance_data.clear();
         let mut asteroid_count = 0;
 
         let belt_alpha = if self.camera_distance <= 2_000_000.0 {
@@ -1191,22 +1156,14 @@ impl SolarSystem {
         } else {
             (1.0 - (self.camera_distance - 2_000_000.0) / 18_000_000.0).max(0.0)
         };
-        
-        struct BodyScreenData {
-            index: usize,
-            screen_x: f32,
-            screen_y: f32,
-            label_y: f32,
-            radius_px: f32,
-            depth: f32,
-        }
-        let mut screen_data = Vec::new();
+
+        self.screen_data.clear();
 
         for (i, body) in self.bodies.iter().enumerate() {
             let abs_pos = positions[i];
             let pos = abs_pos - target;
             
-            if !body.trail.is_empty() && self.camera_distance <= 5_000_000.0 && !body.name.starts_with("Asteroid") && !body.name.starts_with("Kuiper") && !body.name.starts_with("Oort") {
+            if !body.trail.is_empty() && self.camera_distance <= 5_000_000.0 && !body.is_belt {
                 let offset = if let Some(pidx) = body.parent {
                     positions[pidx] - target
                 } else {
@@ -1229,22 +1186,20 @@ impl SolarSystem {
             let dz = rel_cam_z - pos.z;
             let dist = (dx*dx + dy*dy + dz*dz).sqrt();
             
-            let is_small_body = body.name.starts_with("Asteroid") || body.name.starts_with("Kuiper") || body.name.starts_with("Oort");
-            
-            if is_small_body {
+            if body.is_belt {
                 if belt_alpha < 0.02 { continue; }
                 let scale_factor = 0.0004;
                 let min_size = (dist * scale_factor).min(300.0);
                 let render_radius = if min_size > body.radius { min_size } else { body.radius };
-                
-                instance_data.push(pos.x);
-                instance_data.push(pos.y);
-                instance_data.push(pos.z);
-                instance_data.push(render_radius);
-                instance_data.push(body.color.0);
-                instance_data.push(body.color.1);
-                instance_data.push(body.color.2);
-                instance_data.push(1.0);
+
+                self.instance_data.push(pos.x);
+                self.instance_data.push(pos.y);
+                self.instance_data.push(pos.z);
+                self.instance_data.push(render_radius);
+                self.instance_data.push(body.color.0);
+                self.instance_data.push(body.color.1);
+                self.instance_data.push(body.color.2);
+                self.instance_data.push(1.0);
                 asteroid_count += 1;
                 continue;
             }
@@ -1276,7 +1231,7 @@ impl SolarSystem {
                 continue;
             }
 
-            let color_override = if !use_texture || is_star {
+            let color_override = if texture_to_use.is_none() || is_star {
                 Some(body.color)
             } else {
                 None
@@ -1289,7 +1244,7 @@ impl SolarSystem {
             let final_render_radius = if is_black_hole { 0.3 } else { render_radius };
 
             let body_shadow_list = if should_use_lighting {
-                collect_shadow_occluders(&self.bodies, &positions, target, star_rel, i, 4)
+                collect_shadow_occluders(&self.bodies, positions, &self.occluder_indices, target, star_rel, i, 4)
             } else {
                 Vec::new()
             };
@@ -1466,7 +1421,7 @@ impl SolarSystem {
                         let radius_px = (screen_cy - screen_ty).abs();
                         let label_y = screen_cy - radius_px - 20.0;
                         
-                        screen_data.push(BodyScreenData {
+                        self.screen_data.push(BodyScreenData {
                             index: i,
                             screen_x,
                             screen_y: screen_cy,
@@ -1475,17 +1430,17 @@ impl SolarSystem {
                             depth: dist,
                         });
                     } else {
-                        element.style().set_property("display", "none").unwrap();
+                        hide_label(element);
                     }
                 } else {
-                    element.style().set_property("display", "none").unwrap();
+                    hide_label(element);
                 }
             }
         }
 
-        for data in &screen_data {
+        for data in &self.screen_data {
             let mut is_occluded = false;
-            for other in &screen_data {
+            for other in &self.screen_data {
                 if data.index == other.index { continue; }
                 
                 if other.depth < data.depth {
@@ -1503,7 +1458,7 @@ impl SolarSystem {
                 let parent_idx_opt = self.bodies[data.index].parent;
                 if let Some(parent_idx) = parent_idx_opt {
                     if self.bodies[parent_idx].parent.is_some() {
-                        screen_data.iter().any(|d| {
+                        self.screen_data.iter().any(|d| {
                             if d.index != parent_idx { return false; }
                             let dx = data.screen_x - d.screen_x;
                             let dy = data.label_y - d.label_y;
@@ -1520,22 +1475,16 @@ impl SolarSystem {
                 if oort_mode {
                     if is_sun {
                         element.set_text_content(Some("Solar System"));
-                        let style = element.style();
-                        style.set_property("display", "block").unwrap();
-                        style.set_property("left", &format!("{}px", data.screen_x)).unwrap();
-                        style.set_property("top", &format!("{}px", data.label_y)).unwrap();
+                        place_label(element, data.screen_x, data.label_y, "-50%,-100%");
                     } else {
-                        element.style().set_property("display", "none").unwrap();
+                        hide_label(element);
                     }
                 } else {
                     if is_sun { element.set_text_content(Some("Sun")); }
                     if is_occluded || hide_near_parent {
-                        element.style().set_property("display", "none").unwrap();
+                        hide_label(element);
                     } else {
-                        let style = element.style();
-                        style.set_property("display", "block").unwrap();
-                        style.set_property("left", &format!("{}px", data.screen_x)).unwrap();
-                        style.set_property("top", &format!("{}px", data.label_y)).unwrap();
+                        place_label(element, data.screen_x, data.label_y, "-50%,-100%");
                     }
                 }
             }
@@ -1548,7 +1497,7 @@ impl SolarSystem {
         ] {
             if let Some(element) = label_ref {
                 if self.camera_distance < min_dist || self.camera_distance > max_dist {
-                    element.style().set_property("display", "none").unwrap();
+                    hide_label(element);
                     continue;
                 }
                 let mut best_sx = 0.0f32;
@@ -1570,12 +1519,9 @@ impl SolarSystem {
                     if sy < best_sy { best_sy = sy; best_sx = sx; found = true; }
                 }
                 if found {
-                    let style = element.style();
-                    style.set_property("display", "block").unwrap();
-                    style.set_property("left", &format!("{}px", best_sx)).unwrap();
-                    style.set_property("top", &format!("{}px", best_sy - 20.0)).unwrap();
+                    place_label(element, best_sx, best_sy - 20.0, "-50%,-100%");
                 } else {
-                    element.style().set_property("display", "none").unwrap();
+                    hide_label(element);
                 }
             }
         }
@@ -1589,6 +1535,7 @@ impl SolarSystem {
             let earth_radius = self.bodies[ei].radius;
             let show = dist_to_earth < earth_radius * 20.0;
             if show {
+                self.countries_visible = true;
                 let cr = self.bodies[ei].current_rotation;
                 let at = self.bodies[ei].axial_tilt;
                 let (scr, ccr) = cr.sin_cos();
@@ -1605,7 +1552,7 @@ impl SolarSystem {
                     let z2 = y1 * sat + z1 * cat;
                     let dot = x2 * cam_ex + y2 * cam_ey + z2 * cam_ez;
                     if dot < earth_radius * 1.5 {
-                        element.style().set_property("display", "none").unwrap();
+                        hide_label(element);
                         continue;
                     }
                     let wx = earth_rel_pos.x + earth_radius * x2;
@@ -1613,25 +1560,23 @@ impl SolarSystem {
                     let wz = earth_rel_pos.z + earth_radius * z2;
                     let clip_pt = projection * view * Vector4::new(wx, wy, wz, 1.0);
                     if clip_pt.w <= 0.0 {
-                        element.style().set_property("display", "none").unwrap();
+                        hide_label(element);
                         continue;
                     }
                     let ndcx = clip_pt.x / clip_pt.w;
                     let ndcy = clip_pt.y / clip_pt.w;
                     if ndcx < -1.0 || ndcx > 1.0 || ndcy < -1.0 || ndcy > 1.0 {
-                        element.style().set_property("display", "none").unwrap();
+                        hide_label(element);
                         continue;
                     }
                     let sx = (ndcx + 1.0) * width as f32 / 2.0;
                     let sy = (1.0 - ndcy) * height as f32 / 2.0;
-                    let style = element.style();
-                    style.set_property("display", "block").unwrap();
-                    style.set_property("left", &format!("{}px", sx)).unwrap();
-                    style.set_property("top", &format!("{}px", sy)).unwrap();
+                    place_label(element, sx, sy, "-50%,-50%");
                 }
-            } else {
+            } else if self.countries_visible {
+                self.countries_visible = false;
                 for (_, _, element) in &self.country_labels {
-                    element.style().set_property("display", "none").unwrap();
+                    hide_label(element);
                 }
             }
         }
@@ -1652,7 +1597,7 @@ impl SolarSystem {
                         let center = (sun_px.0 + radius_px * 0.094, sun_px.1 + radius_px * 0.264);
                         self.renderer.gl.enable(web_sys::WebGl2RenderingContext::BLEND);
                         self.renderer.gl.blend_func(web_sys::WebGl2RenderingContext::SRC_ALPHA, web_sys::WebGl2RenderingContext::ONE);
-                        self.renderer.draw_screen_texture(galaxy_tex, center, radius_px, 1.3, 0.2, galaxy_fade);
+                        self.renderer.draw_screen_texture(galaxy_tex, (center.0 * dpr, center.1 * dpr), radius_px * dpr, 1.3, 0.2, galaxy_fade);
                         self.renderer.gl.disable(web_sys::WebGl2RenderingContext::BLEND);
                         galaxy_label_state = Some((center, radius_px, galaxy_fade));
                     }
@@ -1684,18 +1629,17 @@ impl SolarSystem {
         }
 
         if asteroid_count > 0 {
-             self.renderer.draw_instanced_mesh(
-                &self.asteroid_mesh,
-                &instance_data,
+            self.renderer.gl.enable(web_sys::WebGl2RenderingContext::BLEND);
+            self.renderer.gl.blend_func(web_sys::WebGl2RenderingContext::SRC_ALPHA, web_sys::WebGl2RenderingContext::ONE_MINUS_SRC_ALPHA);
+            self.renderer.draw_instanced_billboards(
+                &self.belt_mesh,
+                &self.instance_data,
                 asteroid_count,
                 &projection,
                 &view,
-                 &Vector3::new(0.0, 0.0, 0.0),
-                 None,
-                 belt_alpha,
-                 Some((rel_cam_x, rel_cam_y, rel_cam_z)),
-                 Some(BELT_PHOTOMETRY)
-             );
+                belt_alpha,
+            );
+            self.renderer.gl.disable(web_sys::WebGl2RenderingContext::BLEND);
         }
 
         if self.system_type != SystemType::BlackHole {
@@ -1718,7 +1662,7 @@ impl SolarSystem {
                     } else {
                         (1.0, 0.93, 0.72)
                     };
-                    self.renderer.draw_screen_glow((glow_x, glow_y), (radius_px * 9.0).max(36.0), glow_color);
+                    self.renderer.draw_screen_glow((glow_x * dpr, glow_y * dpr), (radius_px * 9.0).max(36.0) * dpr, glow_color);
                 }
             }
         }
@@ -1791,11 +1735,11 @@ impl SolarSystem {
 
         let aspect = width as f32 / height as f32;
         let fov_y = 45.0_f32.to_radians();
-        let near_plane = 0.001_f32.min(self.camera_distance * 0.05).max(1e-7);
+        let near_plane = (self.camera_distance * 0.02).clamp(1e-5, 0.5);
         let far_plane = if self.camera_distance > 2_000_000.0 {
             300_000_000_000.0
         } else {
-            400_000_000.0
+            (self.camera_distance * 200.0).clamp(20_000.0, 400_000_000.0)
         };
         let projection = nalgebra::Matrix4::new_perspective(aspect, fov_y, near_plane, far_plane);
         let view = nalgebra::Matrix4::look_at_rh(
@@ -1821,7 +1765,7 @@ impl SolarSystem {
         let mut best_idx: i32 = -1;
 
         for (i, body) in self.bodies.iter().enumerate() {
-            if body.name.starts_with("Asteroid") || body.name.starts_with("Kuiper") || body.name.starts_with("Oort") {
+            if body.is_belt {
                 continue;
             }
             let center = positions[i] - target;
@@ -1889,7 +1833,8 @@ impl SolarSystem {
         let orbit_angle = (orbit_speed * 86400.0 * days_since_j2000) % (2.0 * std::f32::consts::PI);
 
         self.bodies.push(Body {
-            mesh,
+            mesh: Rc::new(mesh),
+            is_belt: false,
             radius: 0.0003,
             orbit_radius,
             orbit_speed,

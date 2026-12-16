@@ -2,6 +2,9 @@ use nalgebra::{Matrix4, Vector3, Perspective3};
 use engine::mesh::Mesh;
 use engine::renderer::Renderer;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ModelConfig {
@@ -91,6 +94,7 @@ pub struct Game {
     pub car_mesh: Option<Mesh>,
     pub config: Option<AppConfig>,
     pub invincible: bool,
+    fallback_car_meshes: RefCell<HashMap<[u32; 3], Rc<Mesh>>>,
 }
 
 impl Game {
@@ -125,6 +129,7 @@ impl Game {
             car_mesh,
             config,
             invincible: false,
+            fallback_car_meshes: RefCell::new(HashMap::new()),
         }
     }
 
@@ -793,8 +798,11 @@ impl Game {
                 false
             );
         } else {
-            // Fallback to procedural car
-            let mesh = create_car_mesh(r, g, b);
+            let key = [r.to_bits(), g.to_bits(), b.to_bits()];
+            let mesh = self.fallback_car_meshes.borrow_mut()
+                .entry(key)
+                .or_insert_with(|| Rc::new(create_car_mesh(r, g, b)))
+                .clone();
             self.renderer.draw_mesh(&mesh, x, y, z, w, h, d, 0.0, rotation, 0.0, projection, view, None, None, None, false, None, true, false, false, None, None, None, None, false);
         }
     }
@@ -1097,5 +1105,5 @@ fn create_car_mesh(body_r: f32, body_g: f32, body_b: f32) -> Mesh {
     add_box(&mut vertices, &mut indices, 0.0, 0.0, -0.4, 0.1, 0.05, 0.04, 0.15, 0.15, 0.15);
     add_box(&mut vertices, &mut indices, 0.0, 0.0, -0.4, 0.06, 0.03, 0.02, 0.4, 0.5, 0.6);
     
-    Mesh { vertices, indices }
+    Mesh::new(vertices, indices)
 }

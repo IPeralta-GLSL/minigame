@@ -267,9 +267,9 @@ pub fn start_solar_system() -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub async fn load_aquarius_satellite() -> Result<JsValue, JsValue> {
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("No window"))?;
-    let mut opts = RequestInit::new();
-    opts.method("GET");
-    opts.mode(RequestMode::Cors);
+    let opts = RequestInit::new();
+    opts.set_method("GET");
+    opts.set_mode(RequestMode::Cors);
 
     let request = Request::new_with_str_and_init(
         "assets/models/voyager/Voyager.glb",

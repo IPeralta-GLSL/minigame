@@ -1,11 +1,24 @@
 use gltf;
+use std::cell::RefCell;
+use std::rc::Rc;
+use web_sys::WebGlBuffer;
+
+pub struct GpuMesh {
+    pub vertex_buffer: WebGlBuffer,
+    pub index_buffer: WebGlBuffer,
+    pub index_count: i32,
+}
 
 pub struct Mesh {
     pub vertices: Vec<f32>,
     pub indices: Vec<u16>,
+    pub gpu: RefCell<Option<Rc<GpuMesh>>>,
 }
 
 impl Mesh {
+    pub fn new(vertices: Vec<f32>, indices: Vec<u16>) -> Self {
+        Mesh { vertices, indices, gpu: RefCell::new(None) }
+    }
     pub fn cube(size: f32, r: f32, g: f32, b: f32) -> Self {
         let s = size / 2.0;
         let mut vertices = Vec::new();
@@ -57,7 +70,7 @@ impl Mesh {
         add_face(s, -s, s, s, -s, -s, s, s, -s, s, s, s, 0.8);
         add_face(-s, -s, -s, -s, -s, s, -s, s, s, -s, s, -s, 0.6);
 
-        Mesh { vertices, indices }
+        Mesh::new(vertices, indices)
     }
 
     pub fn face_top(size: f32) -> Self {
@@ -102,7 +115,7 @@ impl Mesh {
         // Top
         add_face(-s, s, s, s, s, s, s, s, -s, -s, s, -s, 1.1);
 
-        Mesh { vertices, indices }
+        Mesh::new(vertices, indices)
     }
 
     pub fn face_bottom(size: f32) -> Self {
@@ -147,7 +160,7 @@ impl Mesh {
         // Bottom
         add_face(-s, -s, -s, s, -s, -s, s, -s, s, -s, -s, s, 0.4);
 
-        Mesh { vertices, indices }
+        Mesh::new(vertices, indices)
     }
 
     pub fn face_sides(size: f32) -> Self {
@@ -198,7 +211,7 @@ impl Mesh {
         // Left
         add_face(-s, -s, -s, -s, -s, s, -s, s, s, -s, s, -s, 0.6);
 
-        Mesh { vertices, indices }
+        Mesh::new(vertices, indices)
     }
 
     pub fn from_gltf(bytes: &[u8]) -> Result<Self, String> {
@@ -254,7 +267,7 @@ impl Mesh {
             }
         }
         
-        Ok(Mesh { vertices, indices })
+        Ok(Mesh::new(vertices, indices))
     }
 
     pub fn sphere(radius: f32, lat_segments: u16, long_segments: u16, r: f32, g: f32, b: f32) -> Self {
@@ -308,7 +321,7 @@ impl Mesh {
             }
         }
 
-        Mesh { vertices, indices }
+        Mesh::new(vertices, indices)
     }
 
     pub fn quad(width: f32, height: f32) -> Self {
@@ -327,6 +340,6 @@ impl Mesh {
             0, 2, 3,
         ];
         
-        Mesh { vertices, indices }
+        Mesh::new(vertices, indices)
     }
 }

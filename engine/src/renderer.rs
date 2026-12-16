@@ -1,10 +1,11 @@
 use wasm_bindgen::prelude::*;
 use web_sys::{WebGl2RenderingContext, WebGlProgram, WebGlBuffer, WebGlUniformLocation, HtmlCanvasElement, WebGlTexture, HtmlImageElement, ImageBitmap, ImageBitmapOptions, Request, RequestInit, Response, ExtTextureFilterAnisotropic};
 use nalgebra::{Matrix4, Vector3};
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, GpuMesh};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -169,7 +170,7 @@ const FRAGMENT_SHADER: &str = r#"#version 300 es
     }
     float cloudFbm(vec3 p) {
         float v = 0.0; float a = 0.5;
-        for (int i = 0; i < 6; i++) { v += a * cloudNoise(p); p = p * 2.1 + vec3(1.7, 9.2, 4.3); a *= 0.5; }
+        for (int i = 0; i < 4; i++) { v += a * cloudNoise(p); p = p * 2.1 + vec3(1.7, 9.2, 4.3); a *= 0.5; }
         return v;
     }
     // rotate point around Y axis (east-west wind drift)
@@ -562,6 +563,45 @@ const SCREEN_TEX_FRAGMENT_SHADER: &str = r#"#version 300 es
     }
 "#;
 
+const BILLBOARD_VERTEX_SHADER: &str = r#"#version 300 es
+    in vec3 aPosition;
+    in vec2 aTexCoord;
+    in vec3 aInstancePosition;
+    in float aInstanceScale;
+    in vec3 aInstanceColor;
+    in float aInstanceLight;
+
+    uniform mat4 uView;
+    uniform mat4 uProjection;
+
+    out vec2 vTexCoord;
+    out vec3 vColor;
+
+    void main() {
+        vec3 right = vec3(uView[0][0], uView[1][0], uView[2][0]);
+        vec3 up = vec3(uView[0][1], uView[1][1], uView[2][1]);
+        vec3 worldPos = aInstancePosition + (right * aPosition.x + up * aPosition.y) * aInstanceScale;
+        gl_Position = uProjection * uView * vec4(worldPos, 1.0);
+        vTexCoord = aTexCoord;
+        vColor = aInstanceColor * aInstanceLight;
+    }
+"#;
+
+const BILLBOARD_FRAGMENT_SHADER: &str = r#"#version 300 es
+    precision mediump float;
+    in vec2 vTexCoord;
+    in vec3 vColor;
+    uniform float uGlobalAlpha;
+    out vec4 fragColor;
+
+    void main() {
+        float d = length(vTexCoord - 0.5) * 2.0;
+        float a = 1.0 - smoothstep(0.6, 1.0, d);
+        if (a <= 0.0) discard;
+        fragColor = vec4(vColor, a * uGlobalAlpha);
+    }
+"#;
+
 pub struct Renderer {
     pub gl: WebGl2RenderingContext,
     program: WebGlProgram,
@@ -598,7 +638,6 @@ pub struct Renderer {
     unit_cube_index_buffer: WebGlBuffer,
     unit_cube_index_count: i32,
     dynamic_vertex_buffer: WebGlBuffer,
-    dynamic_index_buffer: WebGlBuffer,
     
     // Instancing
     instanced_program: WebGlProgram,
@@ -640,6 +679,30 @@ pub struct Renderer {
     u_ring_normal_location: WebGlUniformLocation,
     u_ring_center_location: WebGlUniformLocation,
     u_ring_radii_location: WebGlUniformLocation,
+    a_position_loc: u32,
+    a_color_loc: u32,
+    a_texcoord_loc: u32,
+    a_normal_loc: u32,
+    ia_position_loc: i32,
+    ia_normal_loc: i32,
+    ia_texcoord_loc: i32,
+    ia_instance_position_loc: i32,
+    ia_instance_scale_loc: i32,
+    ia_instance_color_loc: i32,
+    ia_instance_light_loc: i32,
+    a_skybox_position_loc: i32,
+    mesh_registry: RefCell<Vec<Rc<GpuMesh>>>,
+    billboard_program: WebGlProgram,
+    u_bb_view_loc: WebGlUniformLocation,
+    u_bb_proj_loc: WebGlUniformLocation,
+    u_bb_global_alpha_loc: WebGlUniformLocation,
+    a_bb_pos_loc: i32,
+    a_bb_tex_loc: i32,
+    a_bb_instance_position_loc: i32,
+    a_bb_instance_scale_loc: i32,
+    a_bb_instance_color_loc: i32,
+    a_bb_instance_light_loc: i32,
+    bb_instance_buffer: WebGlBuffer,
 }
 
 impl Renderer {
@@ -648,7 +711,6 @@ impl Renderer {
         gl.use_program(Some(&program));
 
         let dynamic_vertex_buffer = gl.create_buffer().ok_or("Failed to create buffer")?;
-        let dynamic_index_buffer = gl.create_buffer().ok_or("Failed to create buffer")?;
 
         let mvp_location = gl.get_uniform_location(&program, "uModelViewProjection")
             .ok_or("Failed to get uniform location")?;
@@ -767,6 +829,32 @@ impl Renderer {
         let u_ring_radii_location = gl.get_uniform_location(&program, "uRingRadii")
             .ok_or("Failed to get uRingRadii location")?;
 
+        let a_position_loc = gl.get_attrib_location(&program, "aPosition") as u32;
+        let a_color_loc = gl.get_attrib_location(&program, "aColor") as u32;
+        let a_texcoord_loc = gl.get_attrib_location(&program, "aTexCoord") as u32;
+        let a_normal_loc = gl.get_attrib_location(&program, "aNormal") as u32;
+        let a_skybox_position_loc = gl.get_attrib_location(&skybox_program, "aPosition");
+
+        let ia_position_loc = gl.get_attrib_location(&instanced_program, "aPosition");
+        let ia_normal_loc = gl.get_attrib_location(&instanced_program, "aNormal");
+        let ia_texcoord_loc = gl.get_attrib_location(&instanced_program, "aTexCoord");
+        let ia_instance_position_loc = gl.get_attrib_location(&instanced_program, "aInstancePosition");
+        let ia_instance_scale_loc = gl.get_attrib_location(&instanced_program, "aInstanceScale");
+        let ia_instance_color_loc = gl.get_attrib_location(&instanced_program, "aInstanceColor");
+        let ia_instance_light_loc = gl.get_attrib_location(&instanced_program, "aInstanceLight");
+
+        let billboard_program = create_billboard_program(&gl)?;
+        let u_bb_view_loc = gl.get_uniform_location(&billboard_program, "uView").ok_or("Failed to get bb uView")?;
+        let u_bb_proj_loc = gl.get_uniform_location(&billboard_program, "uProjection").ok_or("Failed to get bb uProjection")?;
+        let u_bb_global_alpha_loc = gl.get_uniform_location(&billboard_program, "uGlobalAlpha").ok_or("Failed to get bb uGlobalAlpha")?;
+        let a_bb_pos_loc = gl.get_attrib_location(&billboard_program, "aPosition");
+        let a_bb_tex_loc = gl.get_attrib_location(&billboard_program, "aTexCoord");
+        let a_bb_instance_position_loc = gl.get_attrib_location(&billboard_program, "aInstancePosition");
+        let a_bb_instance_scale_loc = gl.get_attrib_location(&billboard_program, "aInstanceScale");
+        let a_bb_instance_color_loc = gl.get_attrib_location(&billboard_program, "aInstanceColor");
+        let a_bb_instance_light_loc = gl.get_attrib_location(&billboard_program, "aInstanceLight");
+        let bb_instance_buffer = gl.create_buffer().ok_or("Failed to create bb instance buffer")?;
+
         // Create unit cube buffers
         let unit_cube_vertex_buffer = gl.create_buffer().ok_or("Failed to create unit cube buffer")?;
         let unit_cube_index_buffer = gl.create_buffer().ok_or("Failed to create unit cube index buffer")?;
@@ -818,7 +906,6 @@ impl Renderer {
             unit_cube_index_buffer,
             unit_cube_index_count,
             dynamic_vertex_buffer,
-            dynamic_index_buffer,
             u_use_lighting_location,
             u_light_pos_location,
             u_is_ring_location,
@@ -875,7 +962,172 @@ impl Renderer {
             u_ring_normal_location,
             u_ring_center_location,
             u_ring_radii_location,
+            a_position_loc,
+            a_color_loc,
+            a_texcoord_loc,
+            a_normal_loc,
+            ia_position_loc,
+            ia_normal_loc,
+            ia_texcoord_loc,
+            ia_instance_position_loc,
+            ia_instance_scale_loc,
+            ia_instance_color_loc,
+            ia_instance_light_loc,
+            a_skybox_position_loc,
+            mesh_registry: RefCell::new(Vec::new()),
+            billboard_program,
+            u_bb_view_loc,
+            u_bb_proj_loc,
+            u_bb_global_alpha_loc,
+            a_bb_pos_loc,
+            a_bb_tex_loc,
+            a_bb_instance_position_loc,
+            a_bb_instance_scale_loc,
+            a_bb_instance_color_loc,
+            a_bb_instance_light_loc,
+            bb_instance_buffer,
         })
+    }
+
+    fn ensure_gpu(&self, mesh: &Mesh) -> Rc<GpuMesh> {
+        if let Some(g) = mesh.gpu.borrow().as_ref() {
+            return g.clone();
+        }
+        let gl = &self.gl;
+        let vertex_buffer = gl.create_buffer().expect("Failed to create mesh vertex buffer");
+        gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&vertex_buffer));
+        unsafe {
+            let vert_array = js_sys::Float32Array::view(&mesh.vertices);
+            gl.buffer_data_with_array_buffer_view(
+                WebGl2RenderingContext::ARRAY_BUFFER,
+                &vert_array,
+                WebGl2RenderingContext::STATIC_DRAW,
+            );
+        }
+        let index_buffer = gl.create_buffer().expect("Failed to create mesh index buffer");
+        gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&index_buffer));
+        unsafe {
+            let idx_array = js_sys::Uint16Array::view(&mesh.indices);
+            gl.buffer_data_with_array_buffer_view(
+                WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER,
+                &idx_array,
+                WebGl2RenderingContext::STATIC_DRAW,
+            );
+        }
+        let g = Rc::new(GpuMesh {
+            vertex_buffer,
+            index_buffer,
+            index_count: mesh.indices.len() as i32,
+        });
+        *mesh.gpu.borrow_mut() = Some(g.clone());
+        self.mesh_registry.borrow_mut().push(g.clone());
+        g
+    }
+
+    fn bind_mesh_attributes(&self) {
+        let gl = &self.gl;
+        gl.vertex_attrib_pointer_with_i32(self.a_position_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
+        gl.enable_vertex_attrib_array(self.a_position_loc);
+        gl.vertex_attrib_pointer_with_i32(self.a_color_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 12);
+        gl.enable_vertex_attrib_array(self.a_color_loc);
+        gl.vertex_attrib_pointer_with_i32(self.a_texcoord_loc, 2, WebGl2RenderingContext::FLOAT, false, 44, 24);
+        gl.enable_vertex_attrib_array(self.a_texcoord_loc);
+        gl.vertex_attrib_pointer_with_i32(self.a_normal_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 32);
+        gl.enable_vertex_attrib_array(self.a_normal_loc);
+    }
+
+    pub fn draw_instanced_billboards(
+        &self,
+        mesh: &Mesh,
+        instance_data: &[f32],
+        count: i32,
+        projection: &Matrix4<f32>,
+        view: &Matrix4<f32>,
+        alpha: f32,
+    ) {
+        let gl = &self.gl;
+        gl.use_program(Some(&self.billboard_program));
+        gl.uniform_matrix4fv_with_f32_array(Some(&self.u_bb_view_loc), false, view.as_slice());
+        gl.uniform_matrix4fv_with_f32_array(Some(&self.u_bb_proj_loc), false, projection.as_slice());
+        gl.uniform1f(Some(&self.u_bb_global_alpha_loc), alpha);
+
+        let gpu = self.ensure_gpu(mesh);
+        gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&gpu.vertex_buffer));
+        gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&gpu.index_buffer));
+
+        if self.a_bb_pos_loc != -1 {
+            gl.vertex_attrib_pointer_with_i32(self.a_bb_pos_loc as u32, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
+            gl.enable_vertex_attrib_array(self.a_bb_pos_loc as u32);
+        }
+        if self.a_bb_tex_loc != -1 {
+            gl.vertex_attrib_pointer_with_i32(self.a_bb_tex_loc as u32, 2, WebGl2RenderingContext::FLOAT, false, 44, 24);
+            gl.enable_vertex_attrib_array(self.a_bb_tex_loc as u32);
+        }
+
+        gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.bb_instance_buffer));
+        unsafe {
+            let data_array = js_sys::Float32Array::view(instance_data);
+            gl.buffer_data_with_array_buffer_view(
+                WebGl2RenderingContext::ARRAY_BUFFER,
+                &data_array,
+                WebGl2RenderingContext::DYNAMIC_DRAW,
+            );
+        }
+
+        let stride = 32;
+        if self.a_bb_instance_position_loc != -1 {
+            let l = self.a_bb_instance_position_loc as u32;
+            gl.vertex_attrib_pointer_with_i32(l, 3, WebGl2RenderingContext::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(l);
+            gl.vertex_attrib_divisor(l, 1);
+        }
+        if self.a_bb_instance_scale_loc != -1 {
+            let l = self.a_bb_instance_scale_loc as u32;
+            gl.vertex_attrib_pointer_with_i32(l, 1, WebGl2RenderingContext::FLOAT, false, stride, 12);
+            gl.enable_vertex_attrib_array(l);
+            gl.vertex_attrib_divisor(l, 1);
+        }
+        if self.a_bb_instance_color_loc != -1 {
+            let l = self.a_bb_instance_color_loc as u32;
+            gl.vertex_attrib_pointer_with_i32(l, 3, WebGl2RenderingContext::FLOAT, false, stride, 16);
+            gl.enable_vertex_attrib_array(l);
+            gl.vertex_attrib_divisor(l, 1);
+        }
+        if self.a_bb_instance_light_loc != -1 {
+            let l = self.a_bb_instance_light_loc as u32;
+            gl.vertex_attrib_pointer_with_i32(l, 1, WebGl2RenderingContext::FLOAT, false, stride, 28);
+            gl.enable_vertex_attrib_array(l);
+            gl.vertex_attrib_divisor(l, 1);
+        }
+
+        gl.draw_elements_instanced_with_i32(
+            WebGl2RenderingContext::TRIANGLES,
+            gpu.index_count,
+            WebGl2RenderingContext::UNSIGNED_SHORT,
+            0,
+            count,
+        );
+
+        if self.a_bb_instance_position_loc != -1 {
+            let l = self.a_bb_instance_position_loc as u32;
+            gl.vertex_attrib_divisor(l, 0);
+            gl.disable_vertex_attrib_array(l);
+        }
+        if self.a_bb_instance_scale_loc != -1 {
+            let l = self.a_bb_instance_scale_loc as u32;
+            gl.vertex_attrib_divisor(l, 0);
+            gl.disable_vertex_attrib_array(l);
+        }
+        if self.a_bb_instance_color_loc != -1 {
+            let l = self.a_bb_instance_color_loc as u32;
+            gl.vertex_attrib_divisor(l, 0);
+            gl.disable_vertex_attrib_array(l);
+        }
+        if self.a_bb_instance_light_loc != -1 {
+            let l = self.a_bb_instance_light_loc as u32;
+            gl.vertex_attrib_divisor(l, 0);
+            gl.disable_vertex_attrib_array(l);
+        }
     }
 
     pub fn set_alpha_from_luminance(&self, enabled: bool) {
@@ -972,28 +1224,12 @@ impl Renderer {
         self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.unit_cube_vertex_buffer));
         self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&self.unit_cube_index_buffer));
 
-        let pos_loc = self.gl.get_attrib_location(&self.program, "aPosition") as u32;
-        let col_loc = self.gl.get_attrib_location(&self.program, "aColor") as u32;
-        let tex_loc = self.gl.get_attrib_location(&self.program, "aTexCoord") as u32;
-        let norm_loc = self.gl.get_attrib_location(&self.program, "aNormal") as u32;
-
-        self.gl.vertex_attrib_pointer_with_i32(pos_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
-        self.gl.enable_vertex_attrib_array(pos_loc);
-
-        // We need to set these pointers even if unused, to avoid using pointers from other buffers
-        self.gl.vertex_attrib_pointer_with_i32(col_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 12);
-        self.gl.enable_vertex_attrib_array(col_loc);
-
-        self.gl.vertex_attrib_pointer_with_i32(tex_loc, 2, WebGl2RenderingContext::FLOAT, false, 44, 24);
-        self.gl.enable_vertex_attrib_array(tex_loc);
-        
-        self.gl.vertex_attrib_pointer_with_i32(norm_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 32);
-        self.gl.enable_vertex_attrib_array(norm_loc);
+        self.bind_mesh_attributes();
 
         self.gl.uniform1i(Some(&self.u_use_uniform_color_location), 1);
         self.gl.uniform1i(Some(&self.u_use_texture_location), 0);
-        self.gl.uniform1i(Some(&self.u_use_lighting_location), 0); // Disable lighting
-        self.gl.uniform1i(Some(&self.u_is_black_hole_location), 0); // Disable black hole shader
+        self.gl.uniform1i(Some(&self.u_use_lighting_location), 0);
+        self.gl.uniform1i(Some(&self.u_is_black_hole_location), 0);
         self.gl.uniform3f(Some(&self.u_uniform_color_location), r, g, b);
 
         let model = Matrix4::new_translation(&Vector3::new(x, y, z)) *
@@ -1015,19 +1251,7 @@ impl Renderer {
         self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.unit_cube_vertex_buffer));
         self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&self.unit_cube_index_buffer));
 
-        let pos_loc = self.gl.get_attrib_location(&self.program, "aPosition") as u32;
-        let col_loc = self.gl.get_attrib_location(&self.program, "aColor") as u32;
-        let tex_loc = self.gl.get_attrib_location(&self.program, "aTexCoord") as u32;
-        let norm_loc = self.gl.get_attrib_location(&self.program, "aNormal") as u32;
-
-        self.gl.vertex_attrib_pointer_with_i32(pos_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
-        self.gl.enable_vertex_attrib_array(pos_loc);
-        self.gl.vertex_attrib_pointer_with_i32(col_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 12);
-        self.gl.enable_vertex_attrib_array(col_loc);
-        self.gl.vertex_attrib_pointer_with_i32(tex_loc, 2, WebGl2RenderingContext::FLOAT, false, 44, 24);
-        self.gl.enable_vertex_attrib_array(tex_loc);
-        self.gl.vertex_attrib_pointer_with_i32(norm_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 32);
-        self.gl.enable_vertex_attrib_array(norm_loc);
+        self.bind_mesh_attributes();
 
         self.gl.uniform1i(Some(&self.u_use_uniform_color_location), 0);
         self.gl.uniform1i(Some(&self.u_use_lighting_location), 0);
@@ -1083,32 +1307,13 @@ impl Renderer {
             self.gl.uniform1i(Some(&self.u_skybox_texture_loc), 0);
         }
         
-        // Upload mesh
-        self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.dynamic_vertex_buffer));
-        unsafe {
-            let vert_array = js_sys::Float32Array::view(&mesh.vertices);
-            self.gl.buffer_data_with_array_buffer_view(
-                WebGl2RenderingContext::ARRAY_BUFFER,
-                &vert_array,
-                WebGl2RenderingContext::STATIC_DRAW
-            );
-        }
+        let gpu = self.ensure_gpu(mesh);
+        self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&gpu.vertex_buffer));
+        self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&gpu.index_buffer));
 
-        self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&self.dynamic_index_buffer));
-        unsafe {
-            let idx_array = js_sys::Uint16Array::view(&mesh.indices);
-            self.gl.buffer_data_with_array_buffer_view(
-                WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER,
-                &idx_array,
-                WebGl2RenderingContext::STATIC_DRAW
-            );
-        }
-        
-        // Attributes
-        let pos_loc = self.gl.get_attrib_location(&self.skybox_program, "aPosition");
-        if pos_loc != -1 {
-            self.gl.vertex_attrib_pointer_with_i32(pos_loc as u32, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
-            self.gl.enable_vertex_attrib_array(pos_loc as u32);
+        if self.a_skybox_position_loc != -1 {
+            self.gl.vertex_attrib_pointer_with_i32(self.a_skybox_position_loc as u32, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
+            self.gl.enable_vertex_attrib_array(self.a_skybox_position_loc as u32);
         }
         
         self.gl.draw_elements_with_i32(
@@ -1171,43 +1376,21 @@ impl Renderer {
             self.gl.uniform1i(Some(&self.u_instanced_use_texture_loc), 0);
         }
 
-        self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.dynamic_vertex_buffer));
-        unsafe {
-            let vert_array = js_sys::Float32Array::view(&mesh.vertices);
-            self.gl.buffer_data_with_array_buffer_view(
-                WebGl2RenderingContext::ARRAY_BUFFER,
-                &vert_array,
-                WebGl2RenderingContext::STATIC_DRAW
-            );
+        let gpu = self.ensure_gpu(mesh);
+        self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&gpu.vertex_buffer));
+        self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&gpu.index_buffer));
+
+        if self.ia_position_loc != -1 {
+            self.gl.vertex_attrib_pointer_with_i32(self.ia_position_loc as u32, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
+            self.gl.enable_vertex_attrib_array(self.ia_position_loc as u32);
         }
-
-        self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&self.dynamic_index_buffer));
-        unsafe {
-            let idx_array = js_sys::Uint16Array::view(&mesh.indices);
-            self.gl.buffer_data_with_array_buffer_view(
-                WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER,
-                &idx_array,
-                WebGl2RenderingContext::STATIC_DRAW
-            );
+        if self.ia_texcoord_loc != -1 {
+            self.gl.vertex_attrib_pointer_with_i32(self.ia_texcoord_loc as u32, 2, WebGl2RenderingContext::FLOAT, false, 44, 24);
+            self.gl.enable_vertex_attrib_array(self.ia_texcoord_loc as u32);
         }
-
-        let pos_loc = self.gl.get_attrib_location(&self.instanced_program, "aPosition");
-        let norm_loc = self.gl.get_attrib_location(&self.instanced_program, "aNormal");
-        let tex_loc = self.gl.get_attrib_location(&self.instanced_program, "aTexCoord");
-
-        if pos_loc != -1 {
-            self.gl.vertex_attrib_pointer_with_i32(pos_loc as u32, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
-            self.gl.enable_vertex_attrib_array(pos_loc as u32);
-        }
-
-        if tex_loc != -1 {
-            self.gl.vertex_attrib_pointer_with_i32(tex_loc as u32, 2, WebGl2RenderingContext::FLOAT, false, 44, 24);
-            self.gl.enable_vertex_attrib_array(tex_loc as u32);
-        }
-
-        if norm_loc != -1 {
-            self.gl.vertex_attrib_pointer_with_i32(norm_loc as u32, 3, WebGl2RenderingContext::FLOAT, false, 44, 32);
-            self.gl.enable_vertex_attrib_array(norm_loc as u32);
+        if self.ia_normal_loc != -1 {
+            self.gl.vertex_attrib_pointer_with_i32(self.ia_normal_loc as u32, 3, WebGl2RenderingContext::FLOAT, false, 44, 32);
+            self.gl.enable_vertex_attrib_array(self.ia_normal_loc as u32);
         }
 
         self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.instance_data_buffer));
@@ -1220,10 +1403,10 @@ impl Renderer {
             );
         }
 
-        let i_pos_loc = self.gl.get_attrib_location(&self.instanced_program, "aInstancePosition");
-        let i_scale_loc = self.gl.get_attrib_location(&self.instanced_program, "aInstanceScale");
-        let i_col_loc = self.gl.get_attrib_location(&self.instanced_program, "aInstanceColor");
-        let i_light_loc = self.gl.get_attrib_location(&self.instanced_program, "aInstanceLight");
+        let i_pos_loc = self.ia_instance_position_loc;
+        let i_scale_loc = self.ia_instance_scale_loc;
+        let i_col_loc = self.ia_instance_color_loc;
+        let i_light_loc = self.ia_instance_light_loc;
 
         let stride = 32; // 3+1+3+1 = 8 floats * 4 bytes = 32 bytes
 
@@ -1338,54 +1521,10 @@ impl Renderer {
             self.gl.uniform1i(Some(&self.u_use_night_texture_location), 0);
         }
 
-        self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.dynamic_vertex_buffer));
-        unsafe {
-            let vert_array = js_sys::Float32Array::view(&mesh.vertices);
-            self.gl.buffer_data_with_array_buffer_view(
-                WebGl2RenderingContext::ARRAY_BUFFER,
-                &vert_array,
-                WebGl2RenderingContext::STATIC_DRAW
-            );
-        }
-
-        self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&self.dynamic_index_buffer));
-        unsafe {
-            let idx_array = js_sys::Uint16Array::view(&mesh.indices);
-            self.gl.buffer_data_with_array_buffer_view(
-                WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER,
-                &idx_array,
-                WebGl2RenderingContext::STATIC_DRAW
-            );
-        }
-
-        let pos_loc = self.gl.get_attrib_location(&self.program, "aPosition") as u32;
-        let col_loc = self.gl.get_attrib_location(&self.program, "aColor") as u32;
-        let tex_loc = self.gl.get_attrib_location(&self.program, "aTexCoord") as u32;
-        let norm_loc = self.gl.get_attrib_location(&self.program, "aNormal") as u32;
-
-        // Stride is now 32 + 12 = 44 bytes (3 pos + 3 col + 2 tex + 3 norm) * 4 bytes/float
-        // Wait, Mesh struct needs to be updated to include normals in the vertex buffer.
-        // Currently Mesh::vertices is just a Vec<f32>.
-        // Let's check Mesh implementation.
-        // Assuming we update Mesh to include normals:
-        // Position (3) + Color (3) + TexCoord (2) + Normal (3) = 11 floats = 44 bytes.
-        
-        // For now, let's assume the mesh data is updated.
-        // If not, we need to update Mesh generation first.
-        
-        // Actually, let's check Mesh first.
-        
-        self.gl.vertex_attrib_pointer_with_i32(pos_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
-        self.gl.enable_vertex_attrib_array(pos_loc);
-
-        self.gl.vertex_attrib_pointer_with_i32(col_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 12);
-        self.gl.enable_vertex_attrib_array(col_loc);
-
-        self.gl.vertex_attrib_pointer_with_i32(tex_loc, 2, WebGl2RenderingContext::FLOAT, false, 44, 24);
-        self.gl.enable_vertex_attrib_array(tex_loc);
-        
-        self.gl.vertex_attrib_pointer_with_i32(norm_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 32);
-        self.gl.enable_vertex_attrib_array(norm_loc);
+        let gpu = self.ensure_gpu(mesh);
+        self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&gpu.vertex_buffer));
+        self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&gpu.index_buffer));
+        self.bind_mesh_attributes();
 
         let model = Matrix4::new_translation(&Vector3::new(x, y, z)) *
                     Matrix4::from_axis_angle(&Vector3::z_axis(), rotation_z) *
@@ -1448,37 +1587,10 @@ impl Renderer {
         self.gl.uniform1i(Some(&self.u_use_texture_location), 1);
         self.gl.uniform1i(Some(&self.u_texture_location), 0);
 
-        self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.dynamic_vertex_buffer));
-        unsafe {
-            let vert_array = js_sys::Float32Array::view(&mesh.vertices);
-            self.gl.buffer_data_with_array_buffer_view(
-                WebGl2RenderingContext::ARRAY_BUFFER,
-                &vert_array,
-                WebGl2RenderingContext::STATIC_DRAW
-            );
-        }
-        self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&self.dynamic_index_buffer));
-        unsafe {
-            let idx_array = js_sys::Uint16Array::view(&mesh.indices);
-            self.gl.buffer_data_with_array_buffer_view(
-                WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER,
-                &idx_array,
-                WebGl2RenderingContext::STATIC_DRAW
-            );
-        }
-
-        let pos_loc = self.gl.get_attrib_location(&self.program, "aPosition") as u32;
-        let col_loc = self.gl.get_attrib_location(&self.program, "aColor") as u32;
-        let tex_loc = self.gl.get_attrib_location(&self.program, "aTexCoord") as u32;
-        let norm_loc = self.gl.get_attrib_location(&self.program, "aNormal") as u32;
-        self.gl.vertex_attrib_pointer_with_i32(pos_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 0);
-        self.gl.enable_vertex_attrib_array(pos_loc);
-        self.gl.vertex_attrib_pointer_with_i32(col_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 12);
-        self.gl.enable_vertex_attrib_array(col_loc);
-        self.gl.vertex_attrib_pointer_with_i32(tex_loc, 2, WebGl2RenderingContext::FLOAT, false, 44, 24);
-        self.gl.enable_vertex_attrib_array(tex_loc);
-        self.gl.vertex_attrib_pointer_with_i32(norm_loc, 3, WebGl2RenderingContext::FLOAT, false, 44, 32);
-        self.gl.enable_vertex_attrib_array(norm_loc);
+        let gpu = self.ensure_gpu(mesh);
+        self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&gpu.vertex_buffer));
+        self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&gpu.index_buffer));
+        self.bind_mesh_attributes();
 
         let mut rot = nalgebra::Matrix3::identity();
         for i in 0..3 {
@@ -1594,17 +1706,12 @@ impl Renderer {
             );
         }
 
-        let pos_loc = self.gl.get_attrib_location(&self.program, "aPosition") as u32;
-        let col_loc = self.gl.get_attrib_location(&self.program, "aColor") as u32;
-        let tex_loc = self.gl.get_attrib_location(&self.program, "aTexCoord") as u32;
-        let norm_loc = self.gl.get_attrib_location(&self.program, "aNormal") as u32;
+        self.gl.vertex_attrib_pointer_with_i32(self.a_position_loc, 3, WebGl2RenderingContext::FLOAT, false, 0, 0);
+        self.gl.enable_vertex_attrib_array(self.a_position_loc);
 
-        self.gl.vertex_attrib_pointer_with_i32(pos_loc, 3, WebGl2RenderingContext::FLOAT, false, 0, 0);
-        self.gl.enable_vertex_attrib_array(pos_loc);
-        
-        self.gl.disable_vertex_attrib_array(col_loc);
-        self.gl.disable_vertex_attrib_array(tex_loc);
-        self.gl.disable_vertex_attrib_array(norm_loc);
+        self.gl.disable_vertex_attrib_array(self.a_color_loc);
+        self.gl.disable_vertex_attrib_array(self.a_texcoord_loc);
+        self.gl.disable_vertex_attrib_array(self.a_normal_loc);
 
         self.gl.uniform1i(Some(&self.u_use_uniform_color_location), 1);
         self.gl.uniform1i(Some(&self.u_use_texture_location), 0);
@@ -1700,11 +1807,16 @@ impl Drop for Renderer {
         self.gl.delete_program(Some(&self.skybox_program));
         self.gl.delete_program(Some(&self.glow_program));
         self.gl.delete_program(Some(&self.screen_tex_program));
+        self.gl.delete_program(Some(&self.billboard_program));
         self.gl.delete_buffer(Some(&self.unit_cube_vertex_buffer));
         self.gl.delete_buffer(Some(&self.unit_cube_index_buffer));
         self.gl.delete_buffer(Some(&self.dynamic_vertex_buffer));
-        self.gl.delete_buffer(Some(&self.dynamic_index_buffer));
         self.gl.delete_buffer(Some(&self.instance_data_buffer));
+        self.gl.delete_buffer(Some(&self.bb_instance_buffer));
+        for g in self.mesh_registry.borrow().iter() {
+            self.gl.delete_buffer(Some(&g.vertex_buffer));
+            self.gl.delete_buffer(Some(&g.index_buffer));
+        }
     }
 }
 
@@ -1912,6 +2024,22 @@ fn create_glow_program(gl: &WebGl2RenderingContext) -> Result<WebGlProgram, JsVa
 fn create_screen_tex_program(gl: &WebGl2RenderingContext) -> Result<WebGlProgram, JsValue> {
     let vert_shader = compile_shader(gl, WebGl2RenderingContext::VERTEX_SHADER, SCREEN_TEX_VERTEX_SHADER)?;
     let frag_shader = compile_shader(gl, WebGl2RenderingContext::FRAGMENT_SHADER, SCREEN_TEX_FRAGMENT_SHADER)?;
+
+    let program = gl.create_program().ok_or("Unable to create program")?;
+    gl.attach_shader(&program, &vert_shader);
+    gl.attach_shader(&program, &frag_shader);
+    gl.link_program(&program);
+
+    if gl.get_program_parameter(&program, WebGl2RenderingContext::LINK_STATUS).as_bool().unwrap_or(false) {
+        Ok(program)
+    } else {
+        Err(JsValue::from_str(&gl.get_program_info_log(&program).unwrap_or_default()))
+    }
+}
+
+fn create_billboard_program(gl: &WebGl2RenderingContext) -> Result<WebGlProgram, JsValue> {
+    let vert_shader = compile_shader(gl, WebGl2RenderingContext::VERTEX_SHADER, BILLBOARD_VERTEX_SHADER)?;
+    let frag_shader = compile_shader(gl, WebGl2RenderingContext::FRAGMENT_SHADER, BILLBOARD_FRAGMENT_SHADER)?;
 
     let program = gl.create_program().ok_or("Unable to create program")?;
     gl.attach_shader(&program, &vert_shader);
