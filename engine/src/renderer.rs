@@ -236,6 +236,16 @@ const FRAGMENT_SHADER: &str = r#"#version 300 es
         }
 
         if (uIsStar == 1) {
+            vec3 tint = uUseUniformColor ? uUniformColor : vColor;
+            vec3 vd = normalize(uCameraPos - vFragPos);
+            float ndv = clamp(dot(normalize(vNormal), vd), 0.0, 1.0);
+            if (tint.b > tint.r) {
+                float core = pow(ndv, 0.45);
+                vec3 col = mix(tint * 1.15, vec3(1.0), core) * 1.5;
+                col *= smoothstep(0.0, 0.10, ndv);
+                fragColor = vec4(col, 1.0);
+                return;
+            }
             vec3 sp = normalize(vPos);
             float t = uTime * 0.02;
             vec3 p1 = sp * 6.0 + vec3(t * 0.35, -t * 0.22, t * 0.18);
@@ -245,11 +255,8 @@ const FRAGMENT_SHADER: &str = r#"#version 300 es
             float activity = gran * 0.65 + cells * 0.35;
             vec3 starColor = mix(vec3(0.99, 0.95, 0.84), vec3(1.0, 0.62, 0.15), smoothstep(0.32, 0.78, activity));
             starColor = mix(starColor, vec3(0.55, 0.12, 0.02), smoothstep(0.66, 0.94, activity) * 0.6);
-            vec3 vd = normalize(uCameraPos - vFragPos);
-            float ndv = clamp(dot(normalize(vNormal), vd), 0.0, 1.0);
             float limb = 0.5 + 0.5 * pow(ndv, 0.6);
             float pulse = 0.97 + 0.03 * sin(uTime * 0.8 + activity * 6.0);
-            vec3 tint = uUseUniformColor ? uUniformColor : vColor;
             fragColor = vec4(starColor * limb * pulse * 1.3 * tint, 1.0);
             return;
         }
@@ -1718,6 +1725,16 @@ impl Renderer {
         // Disable lighting for lines
         self.gl.uniform1i(Some(&self.u_use_lighting_location), 0);
         self.gl.uniform1i(Some(&self.u_is_black_hole_location), 0);
+        self.gl.uniform1i(Some(&self.u_is_star_location), 0);
+        self.gl.uniform1i(self.u_is_cloud_location.as_ref(), 0);
+        self.gl.uniform1i(Some(&self.u_is_ring_location), 0);
+        self.gl.uniform1i(Some(&self.u_is_frozen_location), 0);
+        self.gl.uniform1i(Some(&self.u_use_night_texture_location), 0);
+        self.gl.uniform1i(Some(&self.u_photometry_mode_location), 0);
+        self.gl.uniform1f(Some(&self.u_atmosphere_glow_location), 0.0);
+        self.gl.uniform1i(Some(&self.u_ring_shadow_location), 0);
+        self.gl.uniform3f(Some(&self.u_time_color_location), 1.0, 1.0, 1.0);
+        self.gl.uniform1f(Some(&self.u_global_alpha_location), 1.0);
         self.gl.uniform3f(Some(&self.u_uniform_color_location), r, g, b);
 
         let mvp = projection * view * Matrix4::new_translation(&Vector3::new(offset.0, offset.1, offset.2));

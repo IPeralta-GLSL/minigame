@@ -427,7 +427,7 @@ impl SolarSystem {
         if system_type == SystemType::Sirius {
             bodies.push(create_body("Sirius A", 0.796, 0.0, 0.0, 0.0, (0.8, 0.9, 1.0), None, None, None, None, None, 0.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0, "4.02 × 10^30 kg", 9940.0, "The brightest star in the night sky.", None));
             let p_sirius_b = 18309.5;
-            bodies.push(create_body("Sirius B", 0.0039, 1980.0, get_orbit_speed(p_sirius_b), 0.0, (0.9, 0.9, 1.0), Some(0), None, None, None, None, 0.0, 10.0, 0.0, 136.5, 0.0, 0.0, 0.592, "2.02 × 10^30 kg", 25000.0, "A white dwarf companion to Sirius A.", None));
+            bodies.push(create_body("Sirius B", 0.0039, 1980.0, get_orbit_speed(p_sirius_b), 0.0, (0.3, 0.5, 1.0), Some(0), None, None, None, None, 0.0, 10.0, 0.0, 136.5, 0.0, 0.0, 0.592, "2.02 × 10^30 kg", 25000.0, "A white dwarf companion to Sirius A.", None));
         } else {
             if system_type == SystemType::BlackHole {
                 // 3km radius. Earth (6371km) is 0.0042.
@@ -1225,7 +1225,7 @@ impl SolarSystem {
                 None
             };
             
-            let is_star = body.name == "Sun" || body.name == "Sirius A";
+            let is_star = body.name == "Sun" || body.name == "Sirius A" || body.name == "Sirius B";
 
             if self.camera_distance > 5_000_000.0 && !is_star && body.name != "Black Hole" {
                 continue;
@@ -1666,29 +1666,32 @@ impl SolarSystem {
                     }
                 }
             }
-            let star_clip = projection * view * Vector4::new(star_rel.x, star_rel.y, star_rel.z, 1.0);
-            if !glow_occluded && star_clip.w > 0.0 {
-                let ndc_x = star_clip.x / star_clip.w;
-                let ndc_y = star_clip.y / star_clip.w;
-                if ndc_x >= -1.3 && ndc_x <= 1.3 && ndc_y >= -1.3 && ndc_y <= 1.3 {
-                    let glow_x = (ndc_x + 1.0) * width as f32 / 2.0;
-                    let glow_y = (ndc_y + 1.0) * height as f32 / 2.0;
-                    let star_radius = self.bodies[0].radius;
-                    let top_clip = projection * view * Vector4::new(star_rel.x, star_rel.y + star_radius, star_rel.z, 1.0);
-                    let radius_px = if top_clip.w > 0.0 {
-                        ((top_clip.y / top_clip.w - ndc_y).abs() * height as f32 / 2.0).max(2.0)
-                    } else {
-                        2.0
-                    };
-                    let glow_color = if self.system_type == SystemType::Sirius {
-                        (0.65, 0.78, 1.0)
-                    } else {
-                        (1.0, 0.93, 0.72)
-                    };
-                    self.renderer.draw_screen_glow((glow_x * dpr, glow_y * dpr), (radius_px * 9.0).max(36.0) * dpr, glow_color);
-                }
+            if !glow_occluded {
+                let primary_color = if self.system_type == SystemType::Sirius {
+                    (0.65, 0.78, 1.0)
+                } else {
+                    (1.0, 0.93, 0.72)
+                };
+                self.star_glow(star_rel, self.bodies[0].radius, primary_color, 9.0, 36.0, &projection, &view, width, height, dpr);
             }
         }
+    }
+
+    fn star_glow(&self, rel: Vector3<f32>, radius: f32, color: (f32, f32, f32), glow_scale: f32, min_px: f32, projection: &Matrix4<f32>, view: &Matrix4<f32>, width: i32, height: i32, dpr: f32) {
+        let clip = projection * view * Vector4::new(rel.x, rel.y, rel.z, 1.0);
+        if clip.w <= 0.0 { return; }
+        let ndc_x = clip.x / clip.w;
+        let ndc_y = clip.y / clip.w;
+        if ndc_x < -1.3 || ndc_x > 1.3 || ndc_y < -1.3 || ndc_y > 1.3 { return; }
+        let gx = (ndc_x + 1.0) * width as f32 / 2.0;
+        let gy = (ndc_y + 1.0) * height as f32 / 2.0;
+        let top = projection * view * Vector4::new(rel.x, rel.y + radius, rel.z, 1.0);
+        let rpx = if top.w > 0.0 {
+            ((top.y / top.w - ndc_y).abs() * height as f32 / 2.0).max(2.0)
+        } else {
+            2.0
+        };
+        self.renderer.draw_screen_glow((gx * dpr, gy * dpr), (rpx * glow_scale).max(min_px) * dpr, color);
     }
 
     pub fn handle_input(&mut self, key: &str) {
