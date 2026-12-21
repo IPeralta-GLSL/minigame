@@ -1643,8 +1643,31 @@ impl SolarSystem {
         }
 
         if self.system_type != SystemType::BlackHole {
+            let mut glow_occluded = false;
+            if let Some(idx) = self.focused_body_index {
+                if idx != 0 && idx < self.bodies.len() {
+                    let fb = &self.bodies[idx];
+                    if fb.texture.is_some() && self.camera_distance <= fb.radius * 500.0 {
+                        let cam = Vector3::new(rel_cam_x, rel_cam_y, rel_cam_z);
+                        let to_sun = star_rel - cam;
+                        let sun_dist = to_sun.norm();
+                        if sun_dist > 1e-6 {
+                            let dir = to_sun / sun_dist;
+                            let b = cam.dot(&dir);
+                            let c = cam.dot(&cam) - fb.radius * fb.radius;
+                            let disc = b * b - c;
+                            if disc >= 0.0 {
+                                let t = -b - disc.sqrt();
+                                if t > 0.0 && t < sun_dist {
+                                    glow_occluded = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let star_clip = projection * view * Vector4::new(star_rel.x, star_rel.y, star_rel.z, 1.0);
-            if star_clip.w > 0.0 {
+            if !glow_occluded && star_clip.w > 0.0 {
                 let ndc_x = star_clip.x / star_clip.w;
                 let ndc_y = star_clip.y / star_clip.w;
                 if ndc_x >= -1.3 && ndc_x <= 1.3 && ndc_y >= -1.3 && ndc_y <= 1.3 {
