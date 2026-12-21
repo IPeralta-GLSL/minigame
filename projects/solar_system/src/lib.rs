@@ -1593,7 +1593,7 @@ impl SolarSystem {
                     let ndc_y = star_clip.y / star_clip.w;
                     if ndc_x >= -1.3 && ndc_x <= 1.3 && ndc_y >= -1.3 && ndc_y <= 1.3 {
                         let sun_px = ((ndc_x + 1.0) * width as f32 / 2.0, (ndc_y + 1.0) * height as f32 / 2.0);
-                        let radius_px = height as f32 * (1.1 + 0.7 * eased);
+                        let radius_px = height as f32 * (1.8 - 0.7 * eased);
                         let center = (sun_px.0 + radius_px * 0.094, sun_px.1 + radius_px * 0.264);
                         self.renderer.gl.enable(web_sys::WebGl2RenderingContext::BLEND);
                         self.renderer.gl.blend_func(web_sys::WebGl2RenderingContext::SRC_ALPHA, web_sys::WebGl2RenderingContext::ONE);
