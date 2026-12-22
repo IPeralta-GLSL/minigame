@@ -1767,12 +1767,17 @@ impl SolarSystem {
                 }
             }
             if !glow_occluded {
-                let primary_color = if self.system_type == SystemType::Sirius || self.system_type == SystemType::PsrB1620 {
-                    (0.65, 0.78, 1.0)
-                } else {
-                    (1.0, 0.93, 0.72)
-                };
-                self.star_glow(star_rel, self.bodies[0].radius, primary_color, 9.0, 2.0, &projection, &view, width, height, dpr);
+                let t = ((self.camera_distance - 2_000_000.0) / 148_000_000.0).clamp(0.0, 1.0);
+                let far_fade = 1.0 - t * t * (3.0 - 2.0 * t);
+                if far_fade > 0.01 {
+                    let base = if self.system_type == SystemType::Sirius || self.system_type == SystemType::PsrB1620 {
+                        (0.65, 0.78, 1.0)
+                    } else {
+                        (1.0, 0.93, 0.72)
+                    };
+                    let primary_color = (base.0 * far_fade, base.1 * far_fade, base.2 * far_fade);
+                    self.star_glow(star_rel, self.bodies[0].radius, primary_color, 9.0, 2.0, &projection, &view, width, height, dpr);
+                }
             }
         }
     }
