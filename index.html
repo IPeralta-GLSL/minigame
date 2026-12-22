@@ -1077,6 +1077,7 @@
                         <option value="sun">Solar System (Sun)</option>
                         <option value="black_hole">Solar System (Black Hole)</option>
                         <option value="sirius">Sirius System</option>
+                        <option value="psr_b1620">PSR B1620-26 (Pulsar + WD + Planet)</option>
                     </select>
                 </div>
                 
@@ -1181,6 +1182,13 @@
                 title: 'Sirius System',
                 subtitle: 'α Canis Majoris · 8.6 Light-Years Away',
                 desc: 'The brightest star in the night sky. A binary system consisting of Sirius A, a white A-type main-sequence star roughly twice the mass of our Sun, and Sirius B — a dense white dwarf — orbiting each other every ~50 years.',
+                defaultFocus: 0,
+            },
+            psr_b1620: {
+                icon: '✸',
+                title: 'PSR B1620-26',
+                subtitle: 'M4 Globular Cluster · ~7,200 Light-Years Away',
+                desc: 'A rare triple system: a millisecond pulsar spinning every 11 ms (~90 rev/s) paired with a ~0.34 solar-mass white dwarf in a 191-day inner orbit, circled by "Methuselah" — a ~2.5 Jupiter-mass planet at ~23 AU and one of the oldest known worlds (~12.7 billion years). The spin is real; this view defaults to slow motion (10 ms/sec) so the lighthouse sweep is visible. Speed time up to see the true blur.',
                 defaultFocus: 0,
             },
         };
@@ -1558,9 +1566,14 @@
                         load_solar_system(e.target.value);
                         hideSolarLoading();
                         showSystemIntro(e.target.value);
-                        currentSpeed = 1.0;
+                        if (e.target.value === 'psr_b1620') {
+                            currentSpeed = 0.01;
+                            timeSpeedInput.value = speedSteps.findIndex(s => s.val === 0.01);
+                        } else {
+                            currentSpeed = 1.0;
+                            timeSpeedInput.value = REALTIME_INDEX;
+                        }
                         isPaused = false;
-                        timeSpeedInput.value = 0;
                         updateTimeScale();
                     }, 400);
                 });
@@ -1592,6 +1605,9 @@
             let isPaused = false;
             
             const speedSteps = [
+                { val: 0.001, label: "1 ms/sec" },
+                { val: 0.01, label: "10 ms/sec" },
+                { val: 0.1, label: "0.1 sec/sec" },
                 { val: 1, label: "1 sec/sec" },
                 { val: 60, label: "1 min/sec" },
                 { val: 3600, label: "1 hour/sec" },
@@ -1606,6 +1622,8 @@
             ];
             
             timeSpeedInput.max = speedSteps.length - 1;
+            const REALTIME_INDEX = speedSteps.findIndex(s => s.val === 1);
+            timeSpeedInput.value = REALTIME_INDEX;
             updateTimeScale();
             
             function updateTimeScale() {
@@ -1624,7 +1642,7 @@
                     toggleBtn.style.color = '';
                 }
 
-                const step = speedSteps.find(s => Math.abs(s.val - currentSpeed) < 0.1);
+                const step = speedSteps.find(s => s.val === currentSpeed) || speedSteps.find(s => Math.abs(s.val - currentSpeed) < 0.1);
                 if (step) {
                     speedVal.textContent = step.label;
                 } else {
@@ -1659,7 +1677,7 @@
                 resetBtn.addEventListener('click', () => {
                     currentSpeed = 1.0;
                     isPaused = false;
-                    timeSpeedInput.value = 0;
+                    timeSpeedInput.value = REALTIME_INDEX;
                     updateTimeScale();
                 });
             }
@@ -1669,7 +1687,7 @@
                 realtimeBtn.addEventListener('click', () => {
                     currentSpeed = 1.0;
                     isPaused = false;
-                    timeSpeedInput.value = 0;
+                    timeSpeedInput.value = REALTIME_INDEX;
                     set_solar_date(Date.now());
                     updateTimeScale();
                 });

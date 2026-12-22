@@ -116,6 +116,7 @@ const FRAGMENT_SHADER: &str = r#"#version 300 es
     uniform int uShadowCount;
     uniform vec4 uOccluders[4];
     uniform int uIsStar;
+    uniform vec3 uMagAxis;
     uniform int uAlphaFromLuminance;
 
     float sphereShadow(vec3 origin, vec3 dir, float lightDist, vec4 occ) {
@@ -232,6 +233,24 @@ const FRAGMENT_SHADER: &str = r#"#version 300 es
             vec3 bgColor = texture(uBackgroundTexture, uv).rgb;
 
             fragColor = vec4(bgColor, 1.0);
+            return;
+        }
+
+        if (uIsStar == 1 && dot(uMagAxis, uMagAxis) > 0.5) {
+            vec3 n = normalize(vNormal);
+            vec3 v = normalize(uCameraPos - vFragPos);
+            float mu = clamp(dot(n, v), 0.0, 1.0);
+            float cosPsi = 1.0 - (1.0 - mu) / (1.0 - 0.35);
+            vec3 side = n - v * dot(n, v);
+            side /= max(length(side), 1e-5);
+            vec3 sn = v * cosPsi + side * sqrt(max(1.0 - cosPsi * cosPsi, 0.0));
+            float pole = abs(dot(sn, uMagAxis));
+            vec3 col = vec3(0.10, 0.22, 0.55);
+            col = mix(col, vec3(0.35, 0.62, 1.0), pow(pole, 5.0));
+            col = mix(col, vec3(1.0), smoothstep(0.94, 0.99, pole));
+            col *= 0.6 + 0.4 * sqrt(mu);
+            col += vec3(0.25, 0.45, 0.9) * pow(1.0 - mu, 3.0);
+            fragColor = vec4(col, 1.0);
             return;
         }
 
@@ -640,6 +659,7 @@ pub struct Renderer {
     u_shadow_count_location: WebGlUniformLocation,
     u_occluders_location: WebGlUniformLocation,
     u_is_star_location: WebGlUniformLocation,
+    u_mag_axis_location: WebGlUniformLocation,
     u_alpha_from_luminance_location: WebGlUniformLocation,
     unit_cube_vertex_buffer: WebGlBuffer,
     unit_cube_index_buffer: WebGlBuffer,
@@ -772,6 +792,9 @@ impl Renderer {
             .ok_or("Failed to get uOccluders location")?;
         let u_is_star_location = gl.get_uniform_location(&program, "uIsStar")
             .ok_or("Failed to get uIsStar location")?;
+        let u_mag_axis_location = gl.get_uniform_location(&program, "uMagAxis")
+            .ok_or("Failed to get uMagAxis location")?;
+        gl.uniform3f(Some(&u_mag_axis_location), 0.0, 0.0, 0.0);
         let u_alpha_from_luminance_location = gl.get_uniform_location(&program, "uAlphaFromLuminance")
             .ok_or("Failed to get uAlphaFromLuminance location")?;
 
@@ -931,6 +954,7 @@ impl Renderer {
             u_shadow_count_location,
             u_occluders_location,
             u_is_star_location,
+            u_mag_axis_location,
             u_alpha_from_luminance_location,
             instanced_program,
             u_instanced_view_loc,
@@ -1632,6 +1656,11 @@ impl Renderer {
             WebGl2RenderingContext::UNSIGNED_SHORT,
             0
         );
+    }
+
+    pub fn set_magnetic_axis(&self, axis: (f32, f32, f32)) {
+        self.gl.use_program(Some(&self.program));
+        self.gl.uniform3f(Some(&self.u_mag_axis_location), axis.0, axis.1, axis.2);
     }
 
     pub fn set_ring_shadow(&self, enabled: bool, normal: (f32, f32, f32), center: (f32, f32, f32), inner: f32, outer: f32) {

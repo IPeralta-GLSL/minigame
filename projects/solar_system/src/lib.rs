@@ -47,6 +47,7 @@ pub enum SystemType {
     Solar,
     BlackHole,
     Sirius,
+    PsrB1620,
 }
 
 pub struct SolarSystem {
@@ -66,6 +67,8 @@ pub struct SolarSystem {
     galaxy_texture: Option<WebGlTexture>,
     focused_body_index: Option<usize>,
     belt_mesh: Mesh,
+    beam_mesh: Mesh,
+    beam_core_mesh: Mesh,
     ring_mesh: Mesh,
     system_type: SystemType,
     use_celsius: bool,
@@ -121,6 +124,44 @@ fn place_label(element: &HtmlElement, x: f32, y: f32, center: &str) {
 
 fn hide_label(element: &HtmlElement) {
     let _ = element.set_attribute("style", "display:none");
+}
+
+fn cone_mesh(segments: u16, length_steps: u16, base_radius: f32, intensity: f32, color: (f32, f32, f32)) -> Mesh {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for s in 0..=length_steps {
+        let t = s as f32 / length_steps as f32;
+        let y = t;
+        let radius = base_radius * t;
+        let falloff = (1.0 - t) * (1.0 - t);
+        let r = color.0 * intensity * falloff;
+        let g = color.1 * intensity * falloff;
+        let b = color.2 * intensity * falloff;
+        for i in 0..=segments {
+            let a = (i as f32 / segments as f32) * 2.0 * std::f32::consts::PI;
+            let (sn, cs) = a.sin_cos();
+            let x = radius * cs;
+            let z = radius * sn;
+            let n = Vector3::new(cs, 0.25, sn).normalize();
+            vertices.extend_from_slice(&[x, y, z, r, g, b, i as f32 / segments as f32, t, n.x, n.y, n.z]);
+        }
+    }
+    let row = segments + 1;
+    for s in 0..length_steps {
+        for i in 0..segments {
+            let a = s * row + i;
+            let b = a + 1;
+            let c = a + row;
+            let d = c + 1;
+            indices.push(a);
+            indices.push(c);
+            indices.push(b);
+            indices.push(b);
+            indices.push(c);
+            indices.push(d);
+        }
+    }
+    Mesh::new(vertices, indices)
 }
 
 fn photometry_preset(name: &str) -> Option<[f32; 6]> {
@@ -311,6 +352,8 @@ impl SolarSystem {
         let mut bodies = Vec::new();
         let sphere_mesh = Rc::new(Mesh::sphere(1.0, 40, 40, 1.0, 1.0, 1.0));
         let belt_mesh = Mesh::quad(2.0, 2.0);
+        let beam_mesh = cone_mesh(28, 12, 0.10, 0.7, (0.35, 0.65, 1.0));
+        let beam_core_mesh = cone_mesh(20, 12, 0.035, 1.1, (0.8, 0.95, 1.0));
         let ring_mesh = Mesh::quad(2.0, 2.0);
         
         let now_ms = Date::now();
@@ -428,6 +471,10 @@ impl SolarSystem {
             bodies.push(create_body("Sirius A", 0.796, 0.0, 0.0, 0.0, (0.8, 0.9, 1.0), None, None, None, None, None, 0.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0, "4.02 × 10^30 kg", 9940.0, "The brightest star in the night sky.", None));
             let p_sirius_b = 18309.5;
             bodies.push(create_body("Sirius B", 0.0039, 1980.0, get_orbit_speed(p_sirius_b), 0.0, (0.3, 0.5, 1.0), Some(0), None, None, None, None, 0.0, 10.0, 0.0, 136.5, 0.0, 0.0, 0.592, "2.02 × 10^30 kg", 25000.0, "A white dwarf companion to Sirius A.", None));
+        } else if system_type == SystemType::PsrB1620 {
+            bodies.push(create_body("PSR B1620-26", 0.0000066, 0.0, 0.0, 0.0, (0.6, 0.8, 1.0), None, None, None, None, None, 0.0, 0.00000012731, 40.0, 0.0, 0.0, 0.0, 0.0, "2.8 × 10^30 kg", 600000.0, "A millisecond pulsar spinning every 11 ms (~90 rev/s), in the globular cluster M4. Use slow motion to watch the beam sweep.", None));
+            bodies.push(create_body("White Dwarf", 0.005, 78.0, get_orbit_speed(191.4), 0.0, (0.85, 0.85, 0.9), Some(0), None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "6.8 × 10^29 kg", 4000.0, "A ~0.34 solar-mass white dwarf in a 191-day inner binary orbit with the pulsar.", None));
+            bodies.push(create_body("Methuselah", 0.05, 2300.0, get_orbit_speed(36525.0), 0.0, (0.4, 0.6, 0.9), Some(0), Some("projects/solar_system/assets/textures/2k_methuselah.jpg"), None, None, None, 0.0, 0.4, 3.0, 0.0, 0.0, 0.0, 0.0, "4.8 × 10^27 kg", 100.0, "PSR B1620-26 b: a ~2.5 Jupiter-mass circumbinary planet, ~12.7 billion years old, orbiting at ~23 AU.", None));
         } else {
             if system_type == SystemType::BlackHole {
                 // 3km radius. Earth (6371km) is 0.0042.
@@ -769,7 +816,9 @@ impl SolarSystem {
             SystemType::Solar => Some(3),
             SystemType::BlackHole => Some(1),
             SystemType::Sirius => Some(0),
+            SystemType::PsrB1620 => Some(0),
         };
+        let initial_camera = if system_type == SystemType::PsrB1620 { 3200.0 } else { 60.0 };
 
         let utc_sec_today = (now_ms / 1000.0) as f32 % 86400.0;
         let lambda_sun_rad = (43200.0 - utc_sec_today) * 2.0 * std::f32::consts::PI / 86400.0;
@@ -796,8 +845,8 @@ impl SolarSystem {
         SolarSystem {
             renderer,
             bodies,
-            camera_distance: 60.0,
-            camera_target_distance: 60.0,
+            camera_distance: initial_camera,
+            camera_target_distance: initial_camera,
             camera_rotation: (0.5, 0.0),
             camera_target_rotation: (0.5, 0.0),
             last_time: now_ms,
@@ -810,6 +859,8 @@ impl SolarSystem {
             galaxy_texture,
             focused_body_index,
             belt_mesh,
+            beam_mesh,
+            beam_core_mesh,
             ring_mesh,
             system_type,
             use_celsius: true,
@@ -1225,7 +1276,7 @@ impl SolarSystem {
                 None
             };
             
-            let is_star = body.name == "Sun" || body.name == "Sirius A" || body.name == "Sirius B";
+            let is_star = body.name == "Sun" || body.name == "Sirius A" || body.name == "Sirius B" || body.name == "PSR B1620-26";
 
             if self.camera_distance > 5_000_000.0 && !is_star && body.name != "Black Hole" {
                 continue;
@@ -1267,6 +1318,12 @@ impl SolarSystem {
                 }
             }
 
+            if body.name == "PSR B1620-26" {
+                let (st, ct) = body.axial_tilt.sin_cos();
+                let (sp, cp) = body.current_rotation.sin_cos();
+                self.renderer.set_magnetic_axis((st * sp, ct, st * cp));
+            }
+
             self.renderer.draw_mesh(
                 &body.mesh,
                 pos.x, pos.y, pos.z,
@@ -1288,6 +1345,7 @@ impl SolarSystem {
                 atmosphere_preset(&body.name),
                 is_star
             );
+            self.renderer.set_magnetic_axis((0.0, 0.0, 0.0));
 
             if use_texture {
                 if let Some(ring_tex) = &body.ring_texture {
@@ -1436,6 +1494,48 @@ impl SolarSystem {
                     hide_label(element);
                 }
             }
+        }
+
+        if self.system_type == SystemType::PsrB1620 {
+            let ppos = positions[0] - target;
+            let pulsar = &self.bodies[0];
+            let beam_len = 300.0;
+            self.renderer.gl.enable(web_sys::WebGl2RenderingContext::BLEND);
+            self.renderer.gl.blend_func(web_sys::WebGl2RenderingContext::SRC_ALPHA, web_sys::WebGl2RenderingContext::ONE);
+            self.renderer.set_global_alpha(0.30);
+            self.renderer.gl.depth_mask(false);
+            let (sp, cp) = pulsar.current_rotation.sin_cos();
+            for flip in [0.0f32, std::f32::consts::PI] {
+                let (st, ct) = (pulsar.axial_tilt + flip).sin_cos();
+                let rot_x = (st * cp).asin();
+                let rot_z = (-st * sp).atan2(ct);
+                for mesh in [&self.beam_mesh, &self.beam_core_mesh] {
+                    self.renderer.draw_mesh(
+                        mesh,
+                        ppos.x, ppos.y, ppos.z,
+                        beam_len, beam_len, beam_len,
+                        rot_x, 0.0, rot_z,
+                        &projection,
+                        &view,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                        false,
+                        false,
+                        Some((rel_cam_x, rel_cam_y, rel_cam_z)),
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                }
+            }
+            self.renderer.set_global_alpha(1.0);
+            self.renderer.gl.depth_mask(true);
+            self.renderer.gl.disable(web_sys::WebGl2RenderingContext::BLEND);
         }
 
         for data in &self.screen_data {
@@ -1667,7 +1767,7 @@ impl SolarSystem {
                 }
             }
             if !glow_occluded {
-                let primary_color = if self.system_type == SystemType::Sirius {
+                let primary_color = if self.system_type == SystemType::Sirius || self.system_type == SystemType::PsrB1620 {
                     (0.65, 0.78, 1.0)
                 } else {
                     (1.0, 0.93, 0.72)
@@ -1691,6 +1791,8 @@ impl SolarSystem {
         } else {
             2.0
         };
+        let atten = (48.0 / rpx).clamp(0.12, 1.0);
+        let color = (color.0 * atten, color.1 * atten, color.2 * atten);
         self.renderer.draw_screen_glow((gx * dpr, gy * dpr), (rpx * glow_scale).max(min_px) * dpr, color);
     }
 

@@ -245,6 +245,7 @@ pub fn load_solar_system(sim_type: &str) -> Result<(), JsValue> {
     let system_type = match sim_type {
         "black_hole" => SystemType::BlackHole,
         "sirius" => SystemType::Sirius,
+        "psr_b1620" => SystemType::PsrB1620,
         _ => SystemType::Solar,
     };
     let game = SolarSystem::new(renderer, system_type);
