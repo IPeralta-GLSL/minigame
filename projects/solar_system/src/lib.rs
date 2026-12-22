@@ -1197,7 +1197,28 @@ impl SolarSystem {
         }
         self.renderer.gl.uniform1i(Some(&self.renderer.u_use_lighting_location), 1);
         
-        self.renderer.enable_depth_test();
+        self.renderer.gl.disable(web_sys::WebGl2RenderingContext::DEPTH_TEST);
+        self.renderer.gl.depth_mask(false);
+        for (i, body) in self.bodies.iter().enumerate() {
+            if !body.trail.is_empty() && self.camera_distance <= 5_000_000.0 && !body.is_belt {
+                let offset = if let Some(pidx) = body.parent {
+                    positions[pidx] - target
+                } else {
+                    Vector3::new(0.0, 0.0, 0.0) - target
+                };
+                self.renderer.draw_lines(
+                    &body.trail,
+                    body.color.0 * 0.5,
+                    body.color.1 * 0.5,
+                    body.color.2 * 0.5,
+                    (offset.x, offset.y, offset.z),
+                    &projection,
+                    &view
+                );
+            }
+        }
+        self.renderer.gl.enable(web_sys::WebGl2RenderingContext::DEPTH_TEST);
+        self.renderer.gl.depth_mask(true);
 
         self.instance_data.clear();
         let mut asteroid_count = 0;
@@ -1214,24 +1235,6 @@ impl SolarSystem {
             let abs_pos = positions[i];
             let pos = abs_pos - target;
             
-            if !body.trail.is_empty() && self.camera_distance <= 5_000_000.0 && !body.is_belt {
-                let offset = if let Some(pidx) = body.parent {
-                    positions[pidx] - target
-                } else {
-                    Vector3::new(0.0, 0.0, 0.0) - target
-                };
-
-                self.renderer.draw_lines(
-                    &body.trail,
-                    body.color.0 * 0.5,
-                    body.color.1 * 0.5,
-                    body.color.2 * 0.5,
-                    (offset.x, offset.y, offset.z),
-                    &projection,
-                    &view
-                );
-            }
-
             let dx = rel_cam_x - pos.x;
             let dy = rel_cam_y - pos.y;
             let dz = rel_cam_z - pos.z;

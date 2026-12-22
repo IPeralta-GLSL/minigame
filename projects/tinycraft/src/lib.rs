@@ -1,12 +1,20 @@
 use engine::renderer::Renderer;
 use engine::mesh::Mesh;
 use engine::audio::AudioEngine;
+use engine::voxel::{BlockMesh, FrameEnv, VoxelPipeline};
 use kira::sound::static_sound::StaticSoundData;
 use nalgebra::{Matrix4, Vector3, Point3};
 use std::collections::HashMap;
 use web_sys::WebGlTexture;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
+
+mod ao;
+mod clouds;
+
+const STEP_MS: f64 = 1000.0 / 60.0;
+const GRAVITY: f32 = 0.02;
+const JUMP_SPEED: f32 = 0.23;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockType {
@@ -52,17 +60,18 @@ pub struct Minecraft {
     renderer: Renderer,
     blocks: HashMap<(i32, i32, i32), BlockType>,
     player_pos: Vector3<f32>,
-    player_rot: (f32, f32), 
-    cube_mesh: Mesh,
-    top_mesh: Mesh,
-    bottom_mesh: Mesh,
-    side_mesh: Mesh,
+    player_rot: (f32, f32),
+    pipeline: VoxelPipeline,
+    cube_mesh: BlockMesh,
+    top_mesh: BlockMesh,
+    bottom_mesh: BlockMesh,
+    side_mesh: BlockMesh,
     is_locked: bool,
     velocity: Vector3<f32>,
     on_ground: bool,
     selected_block_type: BlockType,
     input_state: InputState,
-    
+
     grass_top_texture: Option<WebGlTexture>,
     grass_side_texture: Option<WebGlTexture>,
     dirt_texture: Option<WebGlTexture>,
@@ -76,21 +85,26 @@ pub struct Minecraft {
     glass_texture: Option<WebGlTexture>,
     snow_texture: Option<WebGlTexture>,
     ice_texture: Option<WebGlTexture>,
-    skybox_texture: Option<WebGlTexture>,
     sun_texture: Option<WebGlTexture>,
     moon_texture: Option<WebGlTexture>,
     time_of_day: f32,
-    
+
     cached_instance_data: HashMap<BlockType, Vec<f32>>,
     cached_counts: HashMap<BlockType, i32>,
+    ao_cache: HashMap<(i32, i32, i32), [f32; 2]>,
+    clouds_start_ms: f64,
     is_dirty: bool,
     last_shadow_time: f32,
-    
+
     audio_engine: Option<AudioEngine>,
     footstep_sounds: HashMap<String, Vec<StaticSoundData>>,
     last_footstep_time: f64,
     current_ground_type: Option<BlockType>,
     last_footstep_category: Option<&'static str>,
+
+    last_update_ms: f64,
+    accumulator_ms: f64,
+    prev_player_pos: Vector3<f32>,
 }
 
 struct InputState {
@@ -98,6 +112,7 @@ struct InputState {
     backward: bool,
     left: bool,
     right: bool,
+    jump: bool,
 }
 
 impl Drop for Minecraft {
@@ -116,7 +131,6 @@ impl Drop for Minecraft {
         if let Some(t) = &self.glass_texture { gl.delete_texture(Some(t)); }
         if let Some(t) = &self.snow_texture { gl.delete_texture(Some(t)); }
         if let Some(t) = &self.ice_texture { gl.delete_texture(Some(t)); }
-        if let Some(t) = &self.skybox_texture { gl.delete_texture(Some(t)); }
         if let Some(t) = &self.sun_texture { gl.delete_texture(Some(t)); }
         if let Some(t) = &self.moon_texture { gl.delete_texture(Some(t)); }
     }
@@ -141,12 +155,11 @@ impl Minecraft {
 
     pub fn new(renderer: Renderer) -> Self {
         let mut blocks = HashMap::new();
-        let cube_mesh = Mesh::cube(1.0, 1.0, 1.0, 1.0);
-        let top_mesh = Mesh::face_top(1.0);
-        let bottom_mesh = Mesh::face_bottom(1.0);
-        let side_mesh = Mesh::face_sides(1.0);
+        let cube_mesh_src = Mesh::cube(1.0, 1.0, 1.0, 1.0);
+        let top_mesh_src = Mesh::face_top(1.0);
+        let bottom_mesh_src = Mesh::face_bottom(1.0);
+        let side_mesh_src = Mesh::face_sides(1.0);
 
-        // Load textures
         let grass_top_texture = renderer.create_texture("projects/tinycraft/assets/tiles/grass_top.png").ok();
         let grass_side_texture = renderer.create_texture("projects/tinycraft/assets/tiles/dirt_grass.png").ok();
         let dirt_texture = renderer.create_texture("projects/tinycraft/assets/tiles/dirt.png").ok();
@@ -160,32 +173,38 @@ impl Minecraft {
         let glass_texture = renderer.create_texture("projects/tinycraft/assets/tiles/glass.png").ok();
         let snow_texture = renderer.create_texture("projects/tinycraft/assets/tiles/snow.png").ok();
         let ice_texture = renderer.create_texture("projects/tinycraft/assets/tiles/ice.png").ok();
-        
-        let skybox_texture = renderer.create_texture("projects/solar_system/assets/textures/cloudy_bright_day.jpg").ok();
-        let sun_texture = renderer.create_texture("projects/tinycraft/assets/Sky/sun.png").ok();
-        let moon_texture = renderer.create_texture("projects/solar_system/assets/textures/2k_moon.jpg").ok();
+
+        let sun_texture = renderer.create_pixel_texture("projects/tinycraft/assets/Sky/sun.png").ok();
+        let moon_texture = renderer.create_pixel_texture("projects/tinycraft/assets/Sky/moon.png").ok();
+
+        let mut pipeline = VoxelPipeline::new(renderer.gl.clone()).expect("VoxelPipeline");
+        pipeline.upload_clouds(&clouds::build_cloud_mesh());
+        let cube_mesh = pipeline.create_block_mesh(&cube_mesh_src);
+        let top_mesh = pipeline.create_block_mesh(&top_mesh_src);
+        let bottom_mesh = pipeline.create_block_mesh(&bottom_mesh_src);
+        let side_mesh = pipeline.create_block_mesh(&side_mesh_src);
 
         let size = 64;
         let water_level = 3;
-        
+
         for x in -size..size {
             for z in -size..size {
                 let is_snow_biome = x > 10;
 
-                let h_base = (x as f32 * 0.1).sin() * 2.0 + 
+                let h_base = (x as f32 * 0.1).sin() * 2.0 +
                     (z as f32 * 0.15).cos() * 2.0 +
                     ((x as f32 * 0.3).sin() * (z as f32 * 0.3).cos()) * 1.0;
-                
+
                 let mountain = if h_base > 2.0 {
                     (h_base - 2.0).powf(1.5) * 2.0
                 } else {
                     0.0
                 };
-                
+
                 let h = (h_base + mountain).round() as i32 + 4;
 
                 blocks.insert((x, 0, z), BlockType::Bedrock);
-                
+
                 for y in 1..=h {
                     if y == h {
                         if y > 8 {
@@ -213,7 +232,7 @@ impl Minecraft {
                         blocks.insert((x, y, z), BlockType::Stone);
                     }
                 }
-                
+
                 if h < water_level {
                     for y in (h+1)..=water_level {
                         if is_snow_biome {
@@ -231,7 +250,7 @@ impl Minecraft {
             for z_base in (-size..size).step_by(tree_spacing) {
                 let offset_x = ((x_base * 31 + z_base * 17) as i32).abs() % 3;
                 let offset_z = ((x_base * 13 + z_base * 23) as i32).abs() % 3;
-                
+
                 let x = x_base + offset_x;
                 let z = z_base + offset_z;
 
@@ -240,7 +259,7 @@ impl Minecraft {
                 if ((x * x + z * z * 3) as i32).abs() % 100 > 40 { continue; }
 
                 let is_snow_biome = x > 10;
-                
+
                 let mut ground_y = -1;
                 for y in (0..20).rev() {
                     if let Some(block) = blocks.get(&(x, y, z)) {
@@ -256,15 +275,15 @@ impl Minecraft {
                     for y in 1..=tree_height {
                         blocks.insert((x, ground_y + y, z), BlockType::Wood);
                     }
-                    
+
                     let leaves_start = ground_y + tree_height - 2;
                     let leaves_end = ground_y + tree_height + 1;
-                    
+
                     for ly in leaves_start..=leaves_end {
                         let radius = if ly == leaves_end { 1 } else { 2 };
                         for lx in -radius..=radius {
                             for lz in -radius..=radius {
-                                if (lx as i32).abs() + (lz as i32).abs() > radius + 1 { continue; } 
+                                if (lx as i32).abs() + (lz as i32).abs() > radius + 1 { continue; }
                                 let key = (x + lx, ly, z + lz);
                                 if !blocks.contains_key(&key) {
                                     if is_snow_biome {
@@ -289,6 +308,7 @@ impl Minecraft {
             blocks,
             player_pos: Vector3::new(0.0, 10.0, 0.0),
             player_rot: (0.0, 0.0),
+            pipeline,
             cube_mesh,
             top_mesh,
             bottom_mesh,
@@ -302,6 +322,7 @@ impl Minecraft {
                 backward: false,
                 left: false,
                 right: false,
+                jump: false,
             },
             grass_top_texture,
             grass_side_texture,
@@ -316,12 +337,13 @@ impl Minecraft {
             glass_texture,
             snow_texture,
             ice_texture,
-            skybox_texture,
             sun_texture,
             moon_texture,
             time_of_day: 0.5,
             cached_instance_data: HashMap::new(),
             cached_counts: HashMap::new(),
+            ao_cache: HashMap::new(),
+            clouds_start_ms: js_sys::Date::now(),
             is_dirty: true,
             last_shadow_time: -1.0,
             audio_engine: None,
@@ -329,58 +351,31 @@ impl Minecraft {
             last_footstep_time: 0.0,
             current_ground_type: None,
             last_footstep_category: None,
+            last_update_ms: 0.0,
+            accumulator_ms: 0.0,
+            prev_player_pos: Vector3::new(0.0, 10.0, 0.0),
         }
     }
-        
-
 
     pub fn update(&mut self) {
-        let speed = 0.02;
-        let max_speed = 0.15;
-        
-        let (yaw, _) = self.player_rot;
-        let forward = Vector3::new(yaw.cos(), 0.0, yaw.sin()).normalize();
-        let right = Vector3::new(-yaw.sin(), 0.0, yaw.cos()).normalize();
-        
-        let mut move_dir = Vector3::new(0.0, 0.0, 0.0);
-        if self.input_state.forward { move_dir += forward; }
-        if self.input_state.backward { move_dir -= forward; }
-        if self.input_state.right { move_dir += right; }
-        if self.input_state.left { move_dir -= right; }
+        let now = js_sys::Date::now();
+        let elapsed = if self.last_update_ms == 0.0 {
+            STEP_MS
+        } else {
+            (now - self.last_update_ms).clamp(0.0, 100.0)
+        };
+        self.last_update_ms = now;
+        self.accumulator_ms += elapsed;
 
-        if move_dir.norm() > 0.0 {
-            move_dir = move_dir.normalize();
-            self.velocity.x += move_dir.x * speed;
-            self.velocity.z += move_dir.z * speed;
+        while self.accumulator_ms >= STEP_MS * 0.5 {
+            self.prev_player_pos = self.player_pos;
+            self.physics_step();
+            self.accumulator_ms -= STEP_MS;
         }
 
-        let h_vel = Vector3::new(self.velocity.x, 0.0, self.velocity.z);
-        if h_vel.norm() > max_speed {
-            let clamped = h_vel.normalize() * max_speed;
-            self.velocity.x = clamped.x;
-            self.velocity.z = clamped.z;
-        }
-
-        self.velocity.y -= 0.02;
-
-        self.player_pos.x += self.velocity.x;
-        self.resolve_collisions(0); 
-        
-        self.player_pos.z += self.velocity.z;
-        self.resolve_collisions(2); 
-
-        self.player_pos.y += self.velocity.y;
-        self.on_ground = false;
-        self.resolve_collisions(1); 
-
-        self.velocity.x *= 0.8;
-        self.velocity.z *= 0.8;
-
-        // Footstep Audio Logic
         if self.on_ground && (self.velocity.x.abs() > 0.01 || self.velocity.z.abs() > 0.01) {
             let now = js_sys::Date::now();
-            if now - self.last_footstep_time > 500.0 { // Play every 500ms
-                // Use the block type detected during collision resolution
+            if now - self.last_footstep_time > 500.0 {
                 let block_type = self.current_ground_type.unwrap_or(BlockType::Grass);
 
                 let sound_category = match block_type {
@@ -427,18 +422,108 @@ impl Minecraft {
         self.update_time_ui();
     }
 
+    fn physics_step(&mut self) {
+        let speed = 0.02;
+        let max_speed = 0.15;
+
+        let (yaw, _) = self.player_rot;
+        let forward = Vector3::new(yaw.cos(), 0.0, yaw.sin()).normalize();
+        let right = Vector3::new(-yaw.sin(), 0.0, yaw.cos()).normalize();
+
+        let mut move_dir = Vector3::new(0.0, 0.0, 0.0);
+        if self.input_state.forward { move_dir += forward; }
+        if self.input_state.backward { move_dir -= forward; }
+        if self.input_state.right { move_dir += right; }
+        if self.input_state.left { move_dir -= right; }
+
+        if move_dir.norm() > 0.0 {
+            move_dir = move_dir.normalize();
+            self.velocity.x += move_dir.x * speed;
+            self.velocity.z += move_dir.z * speed;
+        }
+
+        let h_vel = Vector3::new(self.velocity.x, 0.0, self.velocity.z);
+        if h_vel.norm() > max_speed {
+            let clamped = h_vel.normalize() * max_speed;
+            self.velocity.x = clamped.x;
+            self.velocity.z = clamped.z;
+        }
+
+        let in_water = self.in_water();
+        if in_water {
+            let swim = if self.input_state.jump { 0.015 } else { 0.0 };
+            self.velocity.y = (self.velocity.y - 0.005 + swim).clamp(-0.06, 0.08);
+        } else {
+            if self.input_state.jump && self.on_ground {
+                self.velocity.y = JUMP_SPEED;
+            }
+            self.velocity.y = (self.velocity.y - GRAVITY).max(-0.6);
+        }
+
+        let (vx, vz) = (self.velocity.x, self.velocity.z);
+        self.player_pos.x += vx;
+        self.resolve_collisions(0);
+
+        self.player_pos.z += vz;
+        self.resolve_collisions(2);
+
+        let hit_wall = (vx != 0.0 && self.velocity.x == 0.0) || (vz != 0.0 && self.velocity.z == 0.0);
+        if in_water && hit_wall && self.input_state.jump {
+            self.velocity.y = JUMP_SPEED;
+        }
+
+        self.player_pos.y += self.velocity.y;
+        self.on_ground = false;
+        self.resolve_collisions(1);
+
+        self.velocity.x *= 0.8;
+        self.velocity.z *= 0.8;
+
+        if self.player_pos.y < -10.0 {
+            self.player_pos = self.spawn_point();
+            self.prev_player_pos = self.player_pos;
+            self.velocity = Vector3::new(0.0, 0.0, 0.0);
+        }
+    }
+
+    fn in_water(&self) -> bool {
+        let cell = (
+            self.player_pos.x.round() as i32,
+            (self.player_pos.y - 1.4).round() as i32,
+            self.player_pos.z.round() as i32,
+        );
+        self.blocks.get(&cell) == Some(&BlockType::Water)
+    }
+
+    fn spawn_point(&self) -> Vector3<f32> {
+        let top = (0..256).rev().find(|y| self.blocks.contains_key(&(0, *y, 0))).unwrap_or(10);
+        Vector3::new(0.0, top as f32 + 2.5, 0.0)
+    }
+
+    fn camera_pos(&self) -> Vector3<f32> {
+        let alpha = (self.accumulator_ms / STEP_MS + 0.5).clamp(0.0, 1.0) as f32;
+        self.prev_player_pos + (self.player_pos - self.prev_player_pos) * alpha
+    }
+
+    fn player_bounds(&self) -> (Vector3<f32>, Vector3<f32>) {
+        let half_width = 0.3;
+        let p = self.player_pos;
+        (
+            Vector3::new(p.x - half_width, p.y - 1.5, p.z - half_width),
+            Vector3::new(p.x + half_width, p.y + 0.3, p.z + half_width),
+        )
+    }
+
     fn get_ground_block(&self) -> Option<BlockType> {
         let y = (self.player_pos.y - 2.0).round() as i32;
-        
-        // Check multiple points around the player's base to find a block
-        // This ensures we detect the block even if standing on the edge
+
         let offsets = [
-            (0.0, 0.0),   // Center
-            (0.3, 0.0),   // Right
-            (-0.3, 0.0),  // Left
-            (0.0, 0.3),   // Front
-            (0.0, -0.3),  // Back
-            (0.3, 0.3),   // Corners
+            (0.0, 0.0),
+            (0.3, 0.0),
+            (-0.3, 0.0),
+            (0.0, 0.3),
+            (0.0, -0.3),
+            (0.3, 0.3),
             (0.3, -0.3),
             (-0.3, 0.3),
             (-0.3, -0.3),
@@ -447,9 +532,8 @@ impl Minecraft {
         for (ox, oz) in offsets.iter() {
             let check_x = (self.player_pos.x + ox).round() as i32;
             let check_z = (self.player_pos.z + oz).round() as i32;
-            
+
             if let Some(block) = self.blocks.get(&(check_x, y, check_z)) {
-                // If we found a solid block, return it
                 if *block != BlockType::Water {
                     return Some(*block);
                 }
@@ -464,7 +548,6 @@ impl Minecraft {
             if let Some(document) = window.document() {
                 if let Some(element) = document.get_element_by_id("time-slider") {
                     if let Ok(input) = element.dyn_into::<web_sys::HtmlInputElement>() {
-                        // Check if user is interacting (active element)
                         let is_active = if let Some(active) = document.active_element() {
                             &active == input.as_ref() as &web_sys::Element
                         } else {
@@ -472,17 +555,12 @@ impl Minecraft {
                         };
 
                         if is_active {
-                            // User is dragging, read value
                             let val_str = input.value();
                             if let Ok(val) = val_str.parse::<f32>() {
                                 self.time_of_day = val;
                             }
                         } else {
-                            // Game is running, update slider
-                            // Auto-increment time
-                            // self.time_of_day += 0.0001;
                             if self.time_of_day > 1.0 { self.time_of_day -= 1.0; }
-                            
                             input.set_value(&self.time_of_day.to_string());
                         }
                     }
@@ -500,7 +578,6 @@ impl Minecraft {
             for x in (px - 1)..=(px + 1) {
                 for z in (pz - 1)..=(pz + 1) {
                     if self.blocks.contains_key(&(x, y, z)) {
-                        // Skip collision for water
                         if let Some(block) = self.blocks.get(&(x, y, z)) {
                             if *block == BlockType::Water {
                                 continue;
@@ -511,21 +588,11 @@ impl Minecraft {
                         let block_max = Vector3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
 
                         let player_width = 0.6;
-                        let _player_height = 1.8;
-                        let player_min = Vector3::new(
-                            self.player_pos.x - player_width / 2.0,
-                            self.player_pos.y - 1.5,
-                            self.player_pos.z - player_width / 2.0
-                        );
-                        let player_max = Vector3::new(
-                            self.player_pos.x + player_width / 2.0,
-                            self.player_pos.y + 0.3,
-                            self.player_pos.z + player_width / 2.0
-                        );
+                        let (player_min, player_max) = self.player_bounds();
 
                         if self.aabb_intersect(player_min, player_max, block_min, block_max) {
                             match axis {
-                                0 => { 
+                                0 => {
                                     if self.velocity.x > 0.0 {
                                         self.player_pos.x = block_min.x - player_width / 2.0 - 0.001;
                                     } else if self.velocity.x < 0.0 {
@@ -533,12 +600,12 @@ impl Minecraft {
                                     }
                                     self.velocity.x = 0.0;
                                 },
-                                1 => { 
+                                1 => {
                                     if self.velocity.y > 0.0 {
                                         self.player_pos.y = block_min.y - 0.3 - 0.001;
                                         self.velocity.y = 0.0;
                                     } else if self.velocity.y < 0.0 {
-                                        self.player_pos.y = block_max.y + 1.5; 
+                                        self.player_pos.y = block_max.y + 1.5;
                                         self.velocity.y = 0.0;
                                         self.on_ground = true;
                                         if let Some(block) = self.blocks.get(&(x, y, z)) {
@@ -552,7 +619,7 @@ impl Minecraft {
                                         }
                                     }
                                 },
-                                2 => { 
+                                2 => {
                                     if self.velocity.z > 0.0 {
                                         self.player_pos.z = block_min.z - player_width / 2.0 - 0.001;
                                     } else if self.velocity.z < 0.0 {
@@ -576,39 +643,32 @@ impl Minecraft {
     }
 
     fn calculate_shadow(&self, x: i32, y: i32, z: i32, light_dir: Vector3<f32>) -> f32 {
-        // Start slightly above the top face center to avoid self-shadowing from the block itself
-        // and to avoid shadowing from neighbor ground blocks when sun is low.
+        if light_dir.y <= 0.0 { return 1.0; }
         let origin = Vector3::new(x as f32, y as f32 + 0.6, z as f32);
         let mut ray_pos = origin;
-        
+
         let max_steps = 100;
         let step_size = 0.2;
-        
+
         for _ in 0..max_steps {
-            // Step first
             ray_pos += light_dir * step_size;
-            
+
             let check_x = ray_pos.x.round() as i32;
             let check_y = ray_pos.y.round() as i32;
             let check_z = ray_pos.z.round() as i32;
-            
-            // Removed the column check to allow shadows from blocks directly above (e.g. trees at noon)
-            // if check_x == x && check_z == z {
-            //    continue;
-            // }
 
             if let Some(block) = self.blocks.get(&(check_x, check_y, check_z)) {
                 if matches!(block, BlockType::Leaves) {
-                    return 0.6; 
+                    return 0.6;
                 } else {
-                    return 0.3; 
+                    return 0.3;
                 }
             }
-            
-            if ray_pos.y > 20.0 { break; } 
+
+            if ray_pos.y > 20.0 { break; }
         }
-        
-        1.0 
+
+        1.0
     }
 
     fn is_block_hidden(&self, x: i32, y: i32, z: i32) -> bool {
@@ -625,6 +685,7 @@ impl Minecraft {
                         return false;
                     }
                 },
+                None if neighbor.1 < 0 => {}
                 None => return false,
             }
         }
@@ -639,16 +700,21 @@ impl Minecraft {
             if self.is_block_hidden(*x, *y, *z) {
                 continue;
             }
-            let (r, g, b) = (1.0, 1.0, 1.0);
-            
+
             let light_level = self.calculate_shadow(*x, *y, *z, light_dir);
+            let ao_val = if let Some(v) = self.ao_cache.get(&(*x, *y, *z)) {
+                *v
+            } else {
+                let v = ao::compute_ao(&self.blocks, (*x, *y, *z));
+                self.ao_cache.insert((*x, *y, *z), v);
+                v
+            };
 
             let data = self.cached_instance_data.entry(*block_type).or_insert(Vec::new());
             data.extend_from_slice(&[
-                *x as f32, *y as f32, *z as f32, // Position
-                1.0, // Scale
-                r, g, b, // Color
-                light_level // Light level
+                *x as f32, *y as f32, *z as f32,
+                light_level,
+                ao_val[0], ao_val[1]
             ]);
             *self.cached_counts.entry(*block_type).or_insert(0) += 1;
         }
@@ -656,64 +722,47 @@ impl Minecraft {
 
     pub fn render(&mut self, width: i32, height: i32) {
         self.renderer.resize(width, height);
-        self.renderer.clear_screen(0.5, 0.7, 1.0); // Sky blue
-        self.renderer.enable_depth_test();
-        self.renderer.enable_face_culling();
 
         let aspect = width as f32 / height as f32;
         let projection = Matrix4::new_perspective(aspect, 45.0f32.to_radians(), 0.1, 500.0);
-        
-        // Camera view matrix
+
         let (yaw, pitch) = self.player_rot;
         let front = Vector3::new(
             yaw.cos() * pitch.cos(),
             pitch.sin(),
             yaw.sin() * pitch.cos()
         ).normalize();
-        
-        let target = self.player_pos + front;
+
+        let eye = self.camera_pos();
+        let target = eye + front;
         let view = Matrix4::look_at_rh(
-            &Point3::from(self.player_pos),
+            &Point3::from(eye),
             &Point3::from(target),
             &Vector3::y(),
         );
 
-        // Draw Skybox
-        self.renderer.draw_skybox(&self.cube_mesh, &projection, &view, self.skybox_texture.as_ref());
-        self.renderer.gl.depth_mask(true); // Re-enable depth writing
-
-        // Calculate Sun Position again for shadows
         let sun_angle = (self.time_of_day - 0.25) * std::f32::consts::PI * 2.0;
-        let sun_dist = 100.0;
-        
-        // Sun position for rendering (relative to player so it's always visible)
-        let sun_pos = self.player_pos + Vector3::new(sun_angle.cos() * sun_dist, sun_angle.sin() * sun_dist, 0.0);
-        let moon_pos = self.player_pos + Vector3::new(-sun_angle.cos() * sun_dist, -sun_angle.sin() * sun_dist, 0.0);
-        
-        // Light direction for shadows (Global, independent of player)
-        let light_dir = Vector3::new(sun_angle.cos(), sun_angle.sin(), 0.0).normalize();
-        
-        // Light position for shader (Far away to simulate directional light)
-        let light_pos_uniform = light_dir * 10000.0; 
+        let sun_dir = Vector3::new(sun_angle.cos(), sun_angle.sin(), 0.0).normalize();
+        let moon_dir = -sun_dir;
 
-        // Draw Sun
-        if self.sun_texture.is_some() {
-            self.renderer.draw_textured_cube(sun_pos.x, sun_pos.y, sun_pos.z, 8.0, 8.0, 8.0, self.sun_texture.as_ref(), &projection, &view);
-        }
+        let env = FrameEnv {
+            view: &view,
+            projection: &projection,
+            camera_pos: eye,
+            sun_dir,
+        };
 
-        // Draw Moon
-        if self.moon_texture.is_some() {
-            self.renderer.draw_textured_cube(moon_pos.x, moon_pos.y, moon_pos.z, 6.0, 6.0, 6.0, self.moon_texture.as_ref(), &projection, &view);
-        }
+        self.pipeline.begin_frame();
+        self.pipeline.draw_sky(&env);
+        self.pipeline.draw_body(&env, self.sun_texture.as_ref(), sun_dir, 8.0, (1.0, 0.75, 0.35), 0.6);
+        self.pipeline.draw_body(&env, self.moon_texture.as_ref(), moon_dir, 6.0, (0.55, 0.65, 0.9), 0.25);
 
         if self.is_dirty || (self.time_of_day - self.last_shadow_time).abs() > 0.01 {
-             self.update_instance_data(light_dir);
-             self.last_shadow_time = self.time_of_day;
-             self.is_dirty = false;
+            self.update_instance_data(sun_dir);
+            self.last_shadow_time = self.time_of_day;
+            self.is_dirty = false;
         }
 
-        // Draw each group
-        // Separate water to draw last for transparency
         let mut water_data: Option<&Vec<f32>> = None;
         let mut water_count = 0;
         let mut glass_data: Option<&Vec<f32>> = None;
@@ -739,29 +788,17 @@ impl Minecraft {
             }
 
             let count = self.cached_counts[block_type];
-            
+
             match *block_type {
                 BlockType::Grass => {
-                    self.renderer.draw_instanced_mesh(
-                        &self.top_mesh, &data, count, &projection, &view, &light_pos_uniform, self.grass_top_texture.as_ref(), 1.0, None, None
-                    );
-                    self.renderer.draw_instanced_mesh(
-                        &self.bottom_mesh, &data, count, &projection, &view, &light_pos_uniform, self.dirt_texture.as_ref(), 1.0, None, None
-                    );
-                    self.renderer.draw_instanced_mesh(
-                        &self.side_mesh, &data, count, &projection, &view, &light_pos_uniform, self.grass_side_texture.as_ref(), 1.0, None, None
-                    );
+                    self.pipeline.draw_blocks(&env, &self.top_mesh, data, count, self.grass_top_texture.as_ref(), 1.0);
+                    self.pipeline.draw_blocks(&env, &self.bottom_mesh, data, count, self.dirt_texture.as_ref(), 1.0);
+                    self.pipeline.draw_blocks(&env, &self.side_mesh, data, count, self.grass_side_texture.as_ref(), 1.0);
                 },
                 BlockType::Wood => {
-                    self.renderer.draw_instanced_mesh(
-                        &self.top_mesh, &data, count, &projection, &view, &light_pos_uniform, self.wood_top_texture.as_ref(), 1.0, None, None
-                    );
-                    self.renderer.draw_instanced_mesh(
-                        &self.bottom_mesh, &data, count, &projection, &view, &light_pos_uniform, self.wood_top_texture.as_ref(), 1.0, None, None
-                    );
-                    self.renderer.draw_instanced_mesh(
-                        &self.side_mesh, &data, count, &projection, &view, &light_pos_uniform, self.wood_side_texture.as_ref(), 1.0, None, None
-                    );
+                    self.pipeline.draw_blocks(&env, &self.top_mesh, data, count, self.wood_top_texture.as_ref(), 1.0);
+                    self.pipeline.draw_blocks(&env, &self.bottom_mesh, data, count, self.wood_top_texture.as_ref(), 1.0);
+                    self.pipeline.draw_blocks(&env, &self.side_mesh, data, count, self.wood_side_texture.as_ref(), 1.0);
                 },
                 _ => {
                     let texture = match *block_type {
@@ -773,92 +810,58 @@ impl Minecraft {
                         BlockType::Snow => self.snow_texture.as_ref(),
                         _ => None,
                     };
-                    
-                    self.renderer.draw_instanced_mesh(
-                        &self.cube_mesh, &data, count, &projection, &view, &light_pos_uniform, texture, 1.0, None, None
-                    );
+                    self.pipeline.draw_blocks(&env, &self.cube_mesh, data, count, texture, 1.0);
                 }
             }
         }
+
+        let drift = (js_sys::Date::now() - self.clouds_start_ms) / 1000.0;
+        self.pipeline.draw_clouds(&env, drift);
 
         self.renderer.gl.enable(web_sys::WebGl2RenderingContext::BLEND);
         self.renderer.gl.blend_func(web_sys::WebGl2RenderingContext::SRC_ALPHA, web_sys::WebGl2RenderingContext::ONE_MINUS_SRC_ALPHA);
 
         if let Some(data) = ice_data {
-            self.renderer.draw_instanced_mesh(
-                &self.cube_mesh, &data, ice_count, &projection, &view, &light_pos_uniform, self.ice_texture.as_ref(), 0.8, None, None
-            );
+            self.pipeline.draw_blocks(&env, &self.cube_mesh, data, ice_count, self.ice_texture.as_ref(), 0.8);
         }
-
         if let Some(data) = glass_data {
-            self.renderer.draw_instanced_mesh(
-                &self.cube_mesh, &data, glass_count, &projection, &view, &light_pos_uniform, self.glass_texture.as_ref(), 0.5, None, None
-            );
+            self.pipeline.draw_blocks(&env, &self.cube_mesh, data, glass_count, self.glass_texture.as_ref(), 0.5);
+        }
+        if let Some(data) = water_data {
+            self.pipeline.draw_blocks(&env, &self.cube_mesh, data, water_count, self.water_texture.as_ref(), 0.6);
         }
 
-        if let Some(data) = water_data {
-            self.renderer.draw_instanced_mesh(
-                &self.cube_mesh, &data, water_count, &projection, &view, &light_pos_uniform, self.water_texture.as_ref(), 0.6, None, None
-            );
-        }
-            
-        self.renderer.gl.disable(web_sys::WebGl2RenderingContext::BLEND);
-        
-        // Render selection highlight (raycast)
-        if let Some((_bx, _by, _bz, _face)) = self.raycast() {
-             // Draw a wireframe or slightly larger transparent cube
-             // For now, just draw a marker
-        }
+        self.pipeline.end_frame();
     }
 
     fn init_audio(&mut self) {
         if self.audio_engine.is_none() {
             let audio_engine = AudioEngine::new().ok();
             if let Some(engine) = &audio_engine {
-                // Helper closure to load sounds
                 let mut load_sound = |name: &str, bytes: &[u8]| {
                     if let Ok(sound) = engine.create_sound(bytes) {
                         self.footstep_sounds.entry(name.to_string()).or_insert_with(Vec::new).push(sound);
                     }
                 };
 
-                // Grass
                 load_sound("grass", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Grass - 1).ogg"));
                 load_sound("grass", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Grass - 2).ogg"));
-
-                // Gravel (Dirt)
                 load_sound("gravel", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Gravel - 1).ogg"));
                 load_sound("gravel", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Gravel - 2).ogg"));
-
-                // Stone
                 load_sound("stone", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Stone - 1).ogg"));
                 load_sound("stone", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Stone - 2).ogg"));
-
-                // Wood
                 load_sound("wood", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Wood - 1).ogg"));
                 load_sound("wood", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Wood - 2).ogg"));
-
-                // Foliage (Leaves)
                 load_sound("foliage", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Foliage - 1).ogg"));
                 load_sound("foliage", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Foliage - 2).ogg"));
-
-                // Sand
                 load_sound("sand", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Sand - 1).ogg"));
                 load_sound("sand", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Sand - 2).ogg"));
-
-                // Water
                 load_sound("water", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Water - 1).ogg"));
                 load_sound("water", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Water - 2).ogg"));
-
-                // Snow
                 load_sound("snow", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Snow - 1).ogg"));
                 load_sound("snow", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Snow - 2).ogg"));
-
-                // Ice
                 load_sound("ice", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Ice - 1).ogg"));
                 load_sound("ice", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Ice - 2).ogg"));
-
-                // Glass
                 load_sound("glass", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Broken Glass - 1).ogg"));
                 load_sound("glass", include_bytes!("../assets/audio/JDSherbert - Footstep Foley SFX Pack - Footstep (Broken Glass - 2).ogg"));
             }
@@ -873,11 +876,7 @@ impl Minecraft {
             "s" | "S" => self.input_state.backward = true,
             "a" | "A" => self.input_state.left = true,
             "d" | "D" => self.input_state.right = true,
-            " " => {
-                if self.on_ground {
-                    self.velocity.y = 0.4;
-                }
-            },
+            " " => self.input_state.jump = true,
             "1" => { self.selected_block_type = BlockType::Grass; self.update_block_ui(); },
             "2" => { self.selected_block_type = BlockType::Dirt; self.update_block_ui(); },
             "3" => { self.selected_block_type = BlockType::Stone; self.update_block_ui(); },
@@ -900,10 +899,14 @@ impl Minecraft {
                     BlockType::Stone => 3,
                     BlockType::Wood => 4,
                     BlockType::Leaves => 5,
-                    _ => 1,
+                    BlockType::Sand => 6,
+                    BlockType::Glass => 7,
+                    BlockType::Snow => 8,
+                    BlockType::Ice => 9,
+                    _ => 0,
                 };
 
-                for i in 1..=5 {
+                for i in 1..=9 {
                     if let Some(element) = document.get_element_by_id(&format!("slot-{}", i)) {
                         let class_name = if i == selected_index {
                             "hotbar-slot selected"
@@ -923,6 +926,7 @@ impl Minecraft {
             "s" | "S" => self.input_state.backward = false,
             "a" | "A" => self.input_state.left = false,
             "d" | "D" => self.input_state.right = false,
+            " " => self.input_state.jump = false,
             _ => {}
         }
     }
@@ -934,10 +938,8 @@ impl Minecraft {
     pub fn handle_mouse_move(&mut self, dx: i32, dy: i32) {
         if self.is_locked {
             let sensitivity = 0.005;
-            self.player_rot.0 += dx as f32 * sensitivity; // Yaw (Inverted from -= to +=)
-            self.player_rot.1 -= dy as f32 * sensitivity; // Pitch
-            
-            // Clamp pitch
+            self.player_rot.0 += dx as f32 * sensitivity;
+            self.player_rot.1 -= dy as f32 * sensitivity;
             self.player_rot.1 = self.player_rot.1.max(-1.5).min(1.5);
         }
     }
@@ -946,15 +948,15 @@ impl Minecraft {
         self.init_audio();
         if !self.is_locked {
             self.is_locked = true;
-            // Request pointer lock in JS side ideally
             return;
         }
 
         if let Some((bx, by, bz, face)) = self.raycast() {
-            if button == 0 { // Left click: Break
+            if button == 0 && self.blocks.get(&(bx, by, bz)) != Some(&BlockType::Bedrock) {
                 self.blocks.remove(&(bx, by, bz));
+                ao::invalidate_ao(&mut self.ao_cache, (bx, by, bz));
                 self.is_dirty = true;
-            } else if button == 2 { // Right click: Place
+            } else if button == 2 {
                 let (nx, ny, nz) = match face {
                     0 => (bx + 1, by, bz),
                     1 => (bx - 1, by, bz),
@@ -964,52 +966,69 @@ impl Minecraft {
                     5 => (bx, by, bz - 1),
                     _ => (bx, by, bz),
                 };
-                // Don't place inside player
-                let block_center = Vector3::new(nx as f32, ny as f32, nz as f32);
-                if (self.player_pos - block_center).norm() > 1.5 {
+                let center = Vector3::new(nx as f32, ny as f32, nz as f32);
+                let half = Vector3::new(0.5, 0.5, 0.5);
+                let (player_min, player_max) = self.player_bounds();
+                if !self.aabb_intersect(player_min, player_max, center - half, center + half) {
                     self.blocks.insert((nx, ny, nz), self.selected_block_type);
+                    ao::invalidate_ao(&mut self.ao_cache, (nx, ny, nz));
                     self.is_dirty = true;
                 }
             }
         }
     }
-    
+
     fn raycast(&self) -> Option<(i32, i32, i32, usize)> {
         let (yaw, pitch) = self.player_rot;
-        let dir = Vector3::new(
+        let dir = [
             yaw.cos() * pitch.cos(),
             pitch.sin(),
-            yaw.sin() * pitch.cos()
-        ).normalize();
-        
-        let mut t = 0.0;
-        let step = 0.1;
+            yaw.sin() * pitch.cos(),
+        ];
+        let origin = [
+            self.player_pos.x + 0.5,
+            self.player_pos.y + 0.5,
+            self.player_pos.z + 0.5,
+        ];
         let max_dist = 5.0;
-        
-        while t < max_dist {
-            let pos = self.player_pos + dir * t;
-            let bx = pos.x.round() as i32;
-            let by = pos.y.round() as i32;
-            let bz = pos.z.round() as i32;
-            
-            if self.blocks.contains_key(&(bx, by, bz)) {
-                // Determine face (very simple approximation)
-                // A better way is to use a proper DDA algorithm for voxel raycasting
-                // But for now, let's just return the block.
-                // To get the face, we can check the previous position
-                let prev_pos = self.player_pos + dir * (t - step);
-                let pbx = prev_pos.x.round() as i32;
-                let pby = prev_pos.y.round() as i32;
-                let pbz = prev_pos.z.round() as i32;
-                
-                let face = if pbx > bx { 0 } else if pbx < bx { 1 }
-                           else if pby > by { 2 } else if pby < by { 3 }
-                           else if pbz > bz { 4 } else { 5 };
-                           
-                return Some((bx, by, bz, face));
+
+        let mut cell = [0i32; 3];
+        let mut step = [0i32; 3];
+        let mut next = [f32::INFINITY; 3];
+        let mut delta = [f32::INFINITY; 3];
+        for i in 0..3 {
+            cell[i] = origin[i].floor() as i32;
+            if dir[i] != 0.0 {
+                step[i] = if dir[i] > 0.0 { 1 } else { -1 };
+                delta[i] = 1.0 / dir[i].abs();
+                let to_edge = if dir[i] > 0.0 {
+                    cell[i] as f32 + 1.0 - origin[i]
+                } else {
+                    origin[i] - cell[i] as f32
+                };
+                next[i] = to_edge * delta[i];
             }
-            t += step;
         }
-        None
+
+        loop {
+            let axis = if next[0] < next[1] && next[0] < next[2] {
+                0
+            } else if next[1] < next[2] {
+                1
+            } else {
+                2
+            };
+            if next[axis] > max_dist {
+                return None;
+            }
+            cell[axis] += step[axis];
+            next[axis] += delta[axis];
+
+            let key = (cell[0], cell[1], cell[2]);
+            if self.blocks.get(&key).is_some_and(|b| *b != BlockType::Water) {
+                let face = axis * 2 + if step[axis] > 0 { 1 } else { 0 };
+                return Some((key.0, key.1, key.2, face));
+            }
+        }
     }
 }

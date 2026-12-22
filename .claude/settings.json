@@ -1,0 +1,43 @@
+{
+  "permissions": {
+    "defaultMode": "default",
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "Write(plans/**)",
+      "Edit(plans/**)",
+      "Write(PLAN.md)",
+      "Edit(PLAN.md)"
+    ],
+    "deny": [
+      "MultiEdit",
+      "NotebookEdit",
+      "Edit(src/**)",
+      "Edit(projects/**)",
+      "Edit(engine/**)",
+      "Edit(app/**)",
+      "Edit(.vscode/**)",
+      "Edit(.claude/**)",
+      "Write(src/**)",
+      "Write(projects/**)",
+      "Write(engine/**)",
+      "Write(app/**)",
+      "Write(.vscode/**)",
+      "Write(.claude/**)",
+      "Bash(rm:*)",
+      "Bash(mv:*)",
+      "Bash(cp:*)",
+      "Bash(mkdir:*)",
+      "Bash(touch:*)",
+      "Bash(sed -i:*)",
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(git apply:*)",
+      "Bash(git reset:*)",
+      "Bash(git checkout:*)",
+      "Bash(git restore:*)",
+      "Bash(git clean:*)",
+      "Bash(cargo build:*)",
+      "Bash(wasm-pack build:*)"
+    ]
+  }
+}

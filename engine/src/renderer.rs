@@ -387,7 +387,7 @@ const FRAGMENT_SHADER: &str = r#"#version 300 es
         }
         
         vec3 result;
-        
+
         if (uUseLighting) {
             vec3 ambient = ambientStrength * lightColor;
 
@@ -1279,6 +1279,7 @@ impl Renderer {
     }
 
     pub fn draw_textured_cube(&self, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, texture: Option<&WebGlTexture>, projection: &Matrix4<f32>, view: &Matrix4<f32>) {
+        self.gl.use_program(Some(&self.program));
         self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.unit_cube_vertex_buffer));
         self.gl.bind_buffer(WebGl2RenderingContext::ELEMENT_ARRAY_BUFFER, Some(&self.unit_cube_index_buffer));
 
@@ -1347,13 +1348,15 @@ impl Renderer {
             self.gl.enable_vertex_attrib_array(self.a_skybox_position_loc as u32);
         }
         
+        self.gl.depth_func(WebGl2RenderingContext::LEQUAL);
         self.gl.draw_elements_with_i32(
             WebGl2RenderingContext::TRIANGLES,
             mesh.indices.len() as i32,
             WebGl2RenderingContext::UNSIGNED_SHORT,
             0
         );
-        
+        self.gl.depth_func(WebGl2RenderingContext::LESS);
+
         // Re-enable depth mask
         self.gl.depth_mask(true);
     }
@@ -1732,6 +1735,7 @@ impl Renderer {
     }
 
     pub fn draw_lines(&self, vertices: &[f32], r: f32, g: f32, b: f32, offset: (f32, f32, f32), projection: &Matrix4<f32>, view: &Matrix4<f32>) {
+        self.gl.use_program(Some(&self.program));
         self.gl.bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&self.dynamic_vertex_buffer));
         unsafe {
             let vert_array = js_sys::Float32Array::view(vertices);
@@ -1785,7 +1789,22 @@ impl Renderer {
         wasm_bindgen_futures::spawn_local(async move {
             let _permit = AcquireStreamPermit.await;
             match load_texture_source(&url_owned).await {
-                Ok(source) => upload_texture_source(&gl, &target, &source, aniso),
+                Ok(source) => upload_texture_source(&gl, &target, &source, aniso, false),
+                Err(_) => web_sys::console::error_1(&format!("Failed to load texture: {}", url_owned).into()),
+            }
+        });
+        Ok(texture)
+    }
+
+    pub fn create_pixel_texture(&self, url: &str) -> Result<WebGlTexture, JsValue> {
+        let texture = self.create_placeholder_texture()?;
+        let gl = self.gl.clone();
+        let target = texture.clone();
+        let url_owned = url.to_string();
+        wasm_bindgen_futures::spawn_local(async move {
+            let _permit = AcquireStreamPermit.await;
+            match load_texture_source(&url_owned).await {
+                Ok(source) => upload_texture_source(&gl, &target, &source, None, true),
                 Err(_) => web_sys::console::error_1(&format!("Failed to load texture: {}", url_owned).into()),
             }
         });
@@ -1803,11 +1822,11 @@ impl Renderer {
             let _permit = AcquireStreamPermit.await;
             if let Some(low) = &low {
                 if let Ok(source) = load_texture_source(low).await {
-                    upload_texture_source(&gl, &target, &source, aniso);
+                    upload_texture_source(&gl, &target, &source, aniso, false);
                 }
             }
             match load_texture_source(&high).await {
-                Ok(source) => upload_texture_source(&gl, &target, &source, aniso),
+                Ok(source) => upload_texture_source(&gl, &target, &source, aniso, false),
                 Err(_) => web_sys::console::error_1(&format!("Failed to load texture: {}", high).into()),
             }
         });
@@ -1822,7 +1841,7 @@ impl Renderer {
         wasm_bindgen_futures::spawn_local(async move {
             let _permit = AcquireStreamPermit.await;
             match load_texture_source(&url_owned).await {
-                Ok(source) => upload_texture_source(&gl, &target, &source, aniso),
+                Ok(source) => upload_texture_source(&gl, &target, &source, aniso, false),
                 Err(_) => {}
             }
         });
@@ -1967,7 +1986,7 @@ async fn load_image_element(url: String) -> Result<HtmlImageElement, JsValue> {
     Ok(img)
 }
 
-fn upload_texture_source(gl: &WebGl2RenderingContext, texture: &WebGlTexture, source: &TextureSource, anisotropy: Option<(u32, f32)>) {
+fn upload_texture_source(gl: &WebGl2RenderingContext, texture: &WebGlTexture, source: &TextureSource, anisotropy: Option<(u32, f32)>, nearest: bool) {
     gl.bind_texture(WebGl2RenderingContext::TEXTURE_2D, Some(texture));
     match source {
         TextureSource::Bitmap(bitmap) => {
@@ -1993,13 +2012,20 @@ fn upload_texture_source(gl: &WebGl2RenderingContext, texture: &WebGlTexture, so
             gl.pixel_storei(WebGl2RenderingContext::UNPACK_FLIP_Y_WEBGL, 0);
         }
     }
-    gl.tex_parameteri(WebGl2RenderingContext::TEXTURE_2D, WebGl2RenderingContext::TEXTURE_MAG_FILTER, WebGl2RenderingContext::LINEAR as i32);
-    gl.generate_mipmap(WebGl2RenderingContext::TEXTURE_2D);
-    gl.tex_parameteri(WebGl2RenderingContext::TEXTURE_2D, WebGl2RenderingContext::TEXTURE_MIN_FILTER, WebGl2RenderingContext::LINEAR_MIPMAP_LINEAR as i32);
+    if nearest {
+        gl.tex_parameteri(WebGl2RenderingContext::TEXTURE_2D, WebGl2RenderingContext::TEXTURE_MAG_FILTER, WebGl2RenderingContext::NEAREST as i32);
+        gl.tex_parameteri(WebGl2RenderingContext::TEXTURE_2D, WebGl2RenderingContext::TEXTURE_MIN_FILTER, WebGl2RenderingContext::NEAREST as i32);
+    } else {
+        gl.tex_parameteri(WebGl2RenderingContext::TEXTURE_2D, WebGl2RenderingContext::TEXTURE_MAG_FILTER, WebGl2RenderingContext::LINEAR as i32);
+        gl.generate_mipmap(WebGl2RenderingContext::TEXTURE_2D);
+        gl.tex_parameteri(WebGl2RenderingContext::TEXTURE_2D, WebGl2RenderingContext::TEXTURE_MIN_FILTER, WebGl2RenderingContext::LINEAR_MIPMAP_LINEAR as i32);
+    }
     gl.tex_parameteri(WebGl2RenderingContext::TEXTURE_2D, WebGl2RenderingContext::TEXTURE_WRAP_S, WebGl2RenderingContext::REPEAT as i32);
     gl.tex_parameteri(WebGl2RenderingContext::TEXTURE_2D, WebGl2RenderingContext::TEXTURE_WRAP_T, WebGl2RenderingContext::CLAMP_TO_EDGE as i32);
     if let Some((param, max)) = anisotropy {
-        gl.tex_parameterf(WebGl2RenderingContext::TEXTURE_2D, param, max);
+        if !nearest {
+            gl.tex_parameterf(WebGl2RenderingContext::TEXTURE_2D, param, max);
+        }
     }
 }
 
@@ -2099,7 +2125,7 @@ fn create_billboard_program(gl: &WebGl2RenderingContext) -> Result<WebGlProgram,
     }
 }
 
-fn compile_shader(gl: &WebGl2RenderingContext, shader_type: u32, source: &str) -> Result<web_sys::WebGlShader, JsValue> {
+pub(crate) fn compile_shader(gl: &WebGl2RenderingContext, shader_type: u32, source: &str) -> Result<web_sys::WebGlShader, JsValue> {
     let shader = gl.create_shader(shader_type).ok_or("Unable to create shader")?;
     gl.shader_source(&shader, source);
     gl.compile_shader(&shader);
