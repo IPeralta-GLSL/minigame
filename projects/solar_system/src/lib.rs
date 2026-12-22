@@ -1772,7 +1772,7 @@ impl SolarSystem {
                 } else {
                     (1.0, 0.93, 0.72)
                 };
-                self.star_glow(star_rel, self.bodies[0].radius, primary_color, 9.0, 36.0, &projection, &view, width, height, dpr);
+                self.star_glow(star_rel, self.bodies[0].radius, primary_color, 9.0, 2.0, &projection, &view, width, height, dpr);
             }
         }
     }
